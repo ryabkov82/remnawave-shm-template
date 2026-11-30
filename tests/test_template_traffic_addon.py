@@ -237,6 +237,7 @@ class World:
         self.swap_id_on_get = 0
         self.reply_username = ""
         self.panel_missing = False
+        self.usage_delta_on_confirm = 0
 
     def record(self, method: str, path: str, body: Any, query: str = "") -> None:
         self.calls.append({"method": method, "path": path, "body": body, "query": query})
@@ -337,6 +338,12 @@ class Handler(BaseHTTPRequestHandler):
                     world.panel_failures -= 1
                     self._send(503, {"error": "unavailable"})
                     return
+                if world.jump_clock_on == "read" and world.panel_gets == 1 and world.clock_file:
+                    Path(world.clock_file).write_text(str(world.clock_jump_to))
+                if world.usage_delta_on_confirm and world.panel_gets >= 2:
+                    traffic = world.user.setdefault("userTraffic", {})
+                    traffic["usedTrafficBytes"] = int(traffic.get("usedTrafficBytes") or 0) + int(world.usage_delta_on_confirm)
+                    world.usage_delta_on_confirm = 0
                 self._send(200, {"response": world.user})
                 return
             if path == "/api/users" and method == "PATCH":
@@ -1560,8 +1567,154 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         result = self._early(world, period)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(_reason(result), "limit_kept")
+        self.assertEqual(result.returncode, 0)
         self.assertEqual(_patches(world), [])
         self.assertEqual(world.user["trafficLimitBytes"], TARGET + 5)
+
+    def test_incident_11728_post_delete_expire_is_early(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        self.assertEqual(end, "2026-12-01T00:20:00Z")
+        settings = _settings(period)
+        settings["purchase_id"] = "ca5d0e97c2a9c5c7f62a67001378c209"
+        settings["parent_user_service_id"] = 10935
+        withdraw = _withdraw(True, user_id=3336, user_service_id=11728)
+        used = 109866780017
+        world = World(period)
+        world.parent = _parent()
+        world.parent["data"][0]["user_service_id"] = 10935
+        world.parent["data"][0]["user_id"] = 3336
+        world.user["id"] = 15632
+        world.user["username"] = "us_10935"
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = used
+        world.user["lastTrafficResetAt"] = None
+        world.user["createdAt"] = "2026-11-23T08:10:27.000Z"
+        ordered = self._remove(
+            World(period),
+            _stamp_epoch("2026-11-30T13:07:41Z"),
+            settings=settings,
+            withdraw=withdraw,
+            expire="2026-12-01 03:20:00",
+            shm_tz="Europe/Moscow",
+            us_id="11728",
+            user_id="3336",
+        )
+        self.assertEqual(ordered.returncode, 1, ordered.stdout + ordered.stderr)
+        self.assertEqual(_reason(ordered), "period_open")
+        result = self._remove(
+            world,
+            _stamp_epoch("2026-11-30T13:07:41Z"),
+            settings=settings,
+            withdraw=withdraw,
+            expire="2026-11-30 15:53:36",
+            shm_tz="Europe/Moscow",
+            us_id="11728",
+            user_id="3336",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "restored")
+        self.assertEqual(len(_patches(world)), 1)
+        self.assertEqual(_patches(world)[0]["body"], {"username": "us_10935", "trafficLimitBytes": BASE})
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assertEqual(world.user["userTraffic"]["usedTrafficBytes"], used)
+        self.assertIsNone(world.user["lastTrafficResetAt"])
+        self.assertEqual(world.user["trafficLimitStrategy"], "MONTH")
+        self.assert_clean(world, result)
+
+    def test_confirm_allows_usage_growth_and_rejects_a_drop(self) -> None:
+        period = "2026-11"
+        growing = World(period)
+        growing.user["trafficLimitBytes"] = TARGET
+        growing.user["userTraffic"]["usedTrafficBytes"] = 1024
+        growing.usage_delta_on_confirm = 1000
+        grown = self._early(growing, period)
+        self.assertEqual(grown.returncode, 0, grown.stdout + grown.stderr)
+        self.assertEqual(_reason(grown), "restored")
+        self.assertEqual(growing.user["userTraffic"]["usedTrafficBytes"], 2024)
+        self.assertEqual(len(_patches(growing)), 1)
+        dropped = World(period)
+        dropped.user["trafficLimitBytes"] = TARGET
+        dropped.user["userTraffic"]["usedTrafficBytes"] = 1024
+        dropped.usage_delta_on_confirm = -1
+        rejected = self._early(dropped, period)
+        self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+        self.assertEqual(_reason(rejected), "panel_changed")
+        self.assertEqual(dropped.user["trafficLimitBytes"], BASE)
+        self.assertEqual(len(_patches(dropped)), 1)
+
+    def test_early_remove_uses_reset_gate_when_the_period_closes_first(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        end_epoch = _stamp_epoch(end)
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = 1024
+        world.user["lastTrafficResetAt"] = None
+        world.user["createdAt"] = "2026-11-23T08:10:27.000Z"
+        handle = tempfile.NamedTemporaryFile("w", delete=False)
+        handle.write(str(end_epoch - 60))
+        handle.close()
+        self.addCleanup(Path(handle.name).unlink, missing_ok=True)
+        world.clock_file = handle.name
+        world.clock_jump_to = end_epoch + 60
+        world.jump_clock_on = "read"
+        crossed = self._execute(
+            world,
+            env={"TRAFFIC_ADDON_CLOCK_FILE": handle.name},
+            event="REMOVE",
+            expire="2026-11-30 15:53:36",
+            shm_tz="Europe/Moscow",
+        )
+        self.assertEqual(crossed.returncode, 1, crossed.stdout + crossed.stderr)
+        self.assertEqual(_reason(crossed), "period_closed")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+        world.jump_clock_on = ""
+        waiting = self._remove(
+            world,
+            end_epoch + 60,
+            expire="2026-11-30 15:53:36",
+            shm_tz="Europe/Moscow",
+        )
+        self.assertEqual(waiting.returncode, 1, waiting.stdout + waiting.stderr)
+        self.assertEqual(_reason(waiting), "reset_not_confirmed")
+        self.assertEqual(_patches(world), [])
+
+    def test_early_remove_finishes_when_the_period_closes_during_patch(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        end_epoch = _stamp_epoch(end)
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = 1024
+        world.user["lastTrafficResetAt"] = None
+        world.user["createdAt"] = "2026-11-23T08:10:27.000Z"
+        handle = tempfile.NamedTemporaryFile("w", delete=False)
+        handle.write(str(end_epoch - 60))
+        handle.close()
+        self.addCleanup(Path(handle.name).unlink, missing_ok=True)
+        world.clock_file = handle.name
+        world.clock_jump_to = end_epoch + 60
+        world.jump_clock_on = "patch"
+        finished = self._execute(
+            world,
+            env={"TRAFFIC_ADDON_CLOCK_FILE": handle.name},
+            event="REMOVE",
+            expire="2026-11-30 15:53:36",
+            shm_tz="Europe/Moscow",
+        )
+        self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+        self.assertEqual(_reason(finished), "restored")
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assertEqual(len(_patches(world)), 1)
+
+    def test_limit_patch_has_no_shared_lock(self) -> None:
+        addon = (ROOT / "templates" / "shm-remnawave-traffic-addon.template.sh").read_text()
+        main = (ROOT / "templates" / "shm-remnawave.template.sh").read_text()
+        self.assertNotIn("flock", addon)
+        self.assertNotIn("storage/manage", addon)
+        self.assertNotIn("flock", main)
 
     def test_early_remove_retries_when_panel_or_patch_fails(self) -> None:
         period = "2026-11"

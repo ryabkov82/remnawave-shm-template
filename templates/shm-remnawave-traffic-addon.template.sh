@@ -532,6 +532,8 @@ _used_bytes() {
   printf '%s\n' "${used}"
 }
 
+# The confirming read may show more used bytes: the client keeps transferring
+# while PATCH is in flight. A drop means the counter was reset and is rejected.
 _subscription_unchanged() {
   local before="$1" after="$2" used="$3"
   jq -e --arg expire "$(jq -r '.response.expireAt // ""' "${before}")" \
@@ -540,15 +542,16 @@ _subscription_unchanged() {
         --arg hwid "$(jq -r 'if .response.hwidDeviceLimit == null then "" else (.response.hwidDeviceLimit | tostring) end' "${before}")" \
         --argjson used "${used}" '
       .response as $user
+      | (
+          if ($user.usedTrafficBytes | type) == "number" then $user.usedTrafficBytes
+          elif ($user.userTraffic.usedTrafficBytes | type) == "number" then $user.userTraffic.usedTrafficBytes
+          else -1 end
+        ) as $after
       | ($user.expireAt // "") == $expire
-      and ($user.trafficLimitStrategy // "") == $strategy
-      and ($user.status // "") == $status
-      and (if $user.hwidDeviceLimit == null then "" else ($user.hwidDeviceLimit | tostring) end) == $hwid
-      and (
-        if ($user.usedTrafficBytes | type) == "number" then $user.usedTrafficBytes
-        elif ($user.userTraffic.usedTrafficBytes | type) == "number" then $user.userTraffic.usedTrafficBytes
-        else -1 end
-      ) == $used
+        and ($user.trafficLimitStrategy // "") == $strategy
+        and ($user.status // "") == $status
+        and (if $user.hwidDeviceLimit == null then "" else ($user.hwidDeviceLimit | tostring) end) == $hwid
+        and ($after >= $used)
     ' "${after}" >/dev/null
 }
 
