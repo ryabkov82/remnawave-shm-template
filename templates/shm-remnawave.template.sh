@@ -41,6 +41,16 @@
 # leave the total in place. A missing or unreadable expire is not an early
 # removal. CREATE, BLOCK, REMOVE, UPDATE, Friends Connect and Premium keep
 # the catalog limit. Traffic reset is unchanged.
+# ACTIVATE, PROLONGATE and a new-user CREATE share
+# /run/lock/vff-traffic-<us.id>.lock with remnawave_traffic_addon, whose key
+# is parent_user_service_id. The lock is taken before the panel read and the
+# pack decision and held through the PATCH. It is released when this process
+# exits, including a failed command or a signal. The file is never removed.
+# The wait is at most 15s; the production SSH timeout is 60s. A missed lock
+# exits 1 and spool retries. This process must not take the lock twice.
+# A Remnawave write from outside these two templates is not covered. Client
+# usage can grow between this read and the PATCH; the event does not re-read
+# usage and does not change the limit it already chose because of that growth.
 # TRAFFIC_ADDON_CLOCK_FILE is a test seam and is unset in Production.
 # Unreadable pack history keeps the panel limit, including 0 (unlimited).
 # If that limit cannot be read, the script exits 1 and spool retries.
@@ -180,16 +190,39 @@ SELECTED_INTERNAL_SQUAD_LOAD=""
 log() { echo "[$(date +'%F %T')] $*"; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
+# fd 200 stays open until the process exits. Closing it, or removing the
+# file, would let a second process lock a different inode under the same name.
+TRAFFIC_LOCK_HELD=0
+_traffic_lock_acquire() {
+  local id="$1" dir wait path
+  [[ "${TRAFFIC_LOCK_HELD}" == "0" ]] || fail "lock_nested"
+  [[ "${id}" =~ ^[1-9][0-9]*$ ]] || fail "bad_lock_id"
+  command -v flock >/dev/null 2>&1 || fail "lock_unavailable"
+  dir="${TRAFFIC_LOCK_DIR:-/run/lock}"
+  [[ "${dir}" =~ ^/[A-Za-z0-9_./+-]+$ && "${dir}" != *..* ]] || fail "lock_unavailable"
+  wait="${TRAFFIC_LOCK_WAIT:-15}"
+  [[ "${wait}" =~ ^[0-9]+$ ]] || fail "lock_unavailable"
+  (( wait <= 20 )) || fail "lock_unavailable"
+  path="${dir}/vff-traffic-${id}.lock"
+  : >>"${path}" || fail "lock_unavailable"
+  exec 200>>"${path}" || fail "lock_unavailable"
+  flock -w "${wait}" 200 || fail "lock_timeout"
+  TRAFFIC_LOCK_HELD=1
+  log "traffic lock held parent_user_service_id=${id}"
+}
+
 _auth_header() {
   [[ -n "${REMNAWAVE_API_TOKEN:-}" ]] || fail "server.settings.remnawave.token is empty"
   echo "Authorization: Bearer ${REMNAWAVE_API_TOKEN}"
 }
 
 # HTTP helpers (Remnawave)
-_http_get()    { local p="$1"; shift; curl -skS -H "$(_auth_header)" "$@" "${PANEL_URL}${p}"; }
-_http_post()   { local p="$1"; shift; curl -skS --fail-with-body -X POST -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}"; }
-_http_patch()  { local p="$1"; shift; curl -skS --fail-with-body -X PATCH -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}"; }
-_http_delete() { local p="$1"; shift; curl -skS --fail-with-body -X DELETE -H "$(_auth_header)" "$@" "${PANEL_URL}${p}"; }
+# 200>&- so a panel call does not inherit the traffic lock. If this process
+# is killed, curl must not keep /run/lock/vff-traffic-*.lock held.
+_http_get()    { local p="$1"; shift; curl -skS -H "$(_auth_header)" "$@" "${PANEL_URL}${p}" 200>&-; }
+_http_post()   { local p="$1"; shift; curl -skS --fail-with-body -X POST -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}" 200>&-; }
+_http_patch()  { local p="$1"; shift; curl -skS --fail-with-body -X PATCH -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}" 200>&-; }
+_http_delete() { local p="$1"; shift; curl -skS --fail-with-body -X DELETE -H "$(_auth_header)" "$@" "${PANEL_URL}${p}" 200>&-; }
 
 # Helpers
 
@@ -258,7 +291,7 @@ _lookup_user_id_for_remove() {
   http_code="$(
     curl -skS -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
-      "${PANEL_URL}/api/users/by-username/${username}"
+      "${PANEL_URL}/api/users/by-username/${username}" 200>&-
   )" && curl_rc=0 || curl_rc=$?
 
   if [[ "${curl_rc}" -ne 0 ]]; then
@@ -1022,7 +1055,7 @@ _lookup_user_for_create() {
   http_code="$(
     curl -skS -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
-      "${PANEL_URL}/api/users/by-username/${USERNAME}"
+      "${PANEL_URL}/api/users/by-username/${USERNAME}" 200>&-
   )" && curl_rc=0 || curl_rc=$?
   http_code="${http_code//$'\r'/}"
 
@@ -1139,7 +1172,7 @@ _post_new_user() {
       -H "$(_auth_header)" \
       -H 'Content-Type: application/json' \
       --data "${payload}" \
-      "${PANEL_URL}/api/users"
+      "${PANEL_URL}/api/users" 200>&-
   )" && curl_rc=0 || curl_rc=$?
   http_code="${http_code//$'\r'/}"
 
@@ -1191,7 +1224,7 @@ _storage_read_to() {
   code="$(
     curl -skS --max-time "$(_storage_time_limit)" -o "${dest}" -w "%{http_code}" \
       -H "session-id: ${SESSION_ID}" \
-      "$(_storage_url)"
+      "$(_storage_url)" 200>&-
   )" && curl_rc=0 || curl_rc=$?
   code="${code//$'\r'/}"
   if [[ "${curl_rc}" -ne 0 || -z "${code}" || "${code}" == "000" ]]; then
@@ -1209,7 +1242,7 @@ _storage_write() {
       -H "session-id: ${SESSION_ID}" \
       -H "Content-Type: application/json; charset=utf-8" \
       --data-binary @"${payload}" \
-      "$(_storage_url)"
+      "$(_storage_url)" 200>&-
   )" && curl_rc=0 || curl_rc=$?
   code="${code//$'\r'/}"
   if [[ "${curl_rc}" -ne 0 || -z "${code}" || "${code}" == "000" ]]; then
@@ -1362,7 +1395,7 @@ _save_create_subscription() {
   http_code="$(
     curl -skS -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
-      "${PANEL_URL}/api/subscriptions/by-username/${USERNAME_SANITIZED}"
+      "${PANEL_URL}/api/subscriptions/by-username/${USERNAME_SANITIZED}" 200>&-
   )" && curl_rc=0 || curl_rc=$?
   http_code="${http_code//$'\r'/}"
 
@@ -1424,7 +1457,7 @@ log "EVENT=${EVENT}"
 case "${EVENT}" in
   INIT)
     log "Check SHM API: ${API_URL}"
-    code="$(curl -sk -o /dev/null -w "%{http_code}" "${API_URL}/shm/v1/test")" || true
+    code="$(curl -sk -o /dev/null -w "%{http_code}" "${API_URL}/shm/v1/test" 200>&-)" || true
     [[ "${code}" == "200" ]] || fail "Incorrect SHM API URL: ${API_URL} (status ${code})"
     log "OK"
     ;;
@@ -1444,6 +1477,7 @@ case "${EVENT}" in
       _select_internal_squad_for_create
       log "Effective external squad: $(_effective_external_squad_name)"
       _log_effective_limits
+      _traffic_lock_acquire "${PARENT_US_ID}"
       payload="$(_build_create_payload)"
       _post_new_user "${payload}"
     else
@@ -1456,6 +1490,7 @@ case "${EVENT}" in
 
   ACTIVATE)
     log "Activate ${USERNAME_SANITIZED}"
+    _traffic_lock_acquire "${PARENT_US_ID}"
     _load_panel_user "${USERNAME_SANITIZED}"
     _prepare_update_limit
     user_id="${PANEL_USER_ID}"
@@ -1493,12 +1528,13 @@ case "${EVENT}" in
     fi
 
     log "Delete SHM key vpn_mrzb_{{ us.id }}"
-    curl -skS -X DELETE -H "session-id: ${SESSION_ID}" "${API_URL}/shm/v1/storage/manage/vpn_mrzb_{{ us.id }}" >/dev/null || true
+    curl -skS -X DELETE -H "session-id: ${SESSION_ID}" "${API_URL}/shm/v1/storage/manage/vpn_mrzb_{{ us.id }}" >/dev/null 200>&- || true
     log "done"
     ;;
 
   PROLONGATE)
     log "Prolongate ${USERNAME_SANITIZED}"
+    _traffic_lock_acquire "${PARENT_US_ID}"
     _load_panel_user "${USERNAME_SANITIZED}"
     _prepare_update_limit
     user_id="${PANEL_USER_ID}"

@@ -13,7 +13,17 @@
 # Срок, статус, расход и параметры подключения не меняются.
 #
 # Оплата читается из списания текущего экземпляра. Собственного состояния,
-# storage, подписи и блокировки у шаблона нет: результат — код выхода spool.
+# storage и подписи у шаблона нет: результат — код выхода spool.
+#
+# CREATE и REMOVE берут /run/lock/vff-traffic-<parent_user_service_id>.lock
+# вместе с основным шаблоном remnawave (для него ключ — us.id). Захват стоит
+# до проверки оплаты, чтения панели и решения по лимиту и держится до выхода
+# процесса, включая PATCH и подтверждающее чтение. Файл блокировки не
+# удаляется. Ожидание не дольше 15 с; если flock не получен, код 1 и
+# level=temporary, spool повторяет задачу. Повторный захват в том же процессе
+# запрещён. Запись лимита через API Remnawave мимо этих двух шаблонов
+# блокировкой не покрыта. Рост usedTrafficBytes между чтением и PATCH
+# подтверждение принимает; уменьшение счётчика отклоняется.
 #
 # Успех — только код 0 после повторного чтения панели. Если во время PATCH
 # период уже закрылся, код 0 не возвращается: в stderr остаётся диагностика.
@@ -138,6 +148,29 @@ _result() {
 stop_temporary() { _result temporary "$1"; exit 1; }
 stop_permanent() { _result permanent "$1"; exit 1; }
 
+# fd 200 закрывается только вместе с процессом. Удаление файла выпустило бы
+# второй, независимый flock под тем же именем.
+TRAFFIC_LOCK_HELD=0
+_traffic_lock_acquire() {
+  local id="$1" dir wait path
+  [[ "${TRAFFIC_LOCK_HELD}" == "0" ]] || stop_permanent "lock_nested"
+  [[ "${id}" =~ ^[1-9][0-9]*$ ]] || stop_permanent "bad_lock_id"
+  command -v flock >/dev/null 2>&1 || stop_temporary "lock_unavailable"
+  dir="${TRAFFIC_LOCK_DIR:-/run/lock}"
+  [[ "${dir}" =~ ^/[A-Za-z0-9_./+-]+$ && "${dir}" != *..* ]] || stop_temporary "lock_unavailable"
+  wait="${TRAFFIC_LOCK_WAIT:-15}"
+  [[ "${wait}" =~ ^[0-9]+$ ]] || stop_temporary "lock_unavailable"
+  (( wait <= 20 )) || stop_temporary "lock_unavailable"
+  path="${dir}/vff-traffic-${id}.lock"
+  : >>"${path}" || stop_temporary "lock_unavailable"
+  exec 200>>"${path}" || stop_temporary "lock_unavailable"
+  if ! flock -w "${wait}" 200; then
+    stop_temporary "lock_timeout"
+  fi
+  TRAFFIC_LOCK_HELD=1
+  log "traffic lock held parent_user_service_id=${id}"
+}
+
 _scalar() {
   local raw="$1"
   raw="${raw#__SHM_JSON__}"
@@ -166,7 +199,9 @@ _curl_code() {
   local dest="$1"
   shift
   local code curl_rc
-  code="$(curl -sS --max-time "$(_max_time)" -o "${dest}" -w "%{http_code}" "$@")" && curl_rc=0 || curl_rc=$?
+  # 200>&- keeps this curl from inheriting the traffic lock. A killed shell
+  # must drop the lock even while the HTTP call is still running.
+  code="$(curl -sS --max-time "$(_max_time)" -o "${dest}" -w "%{http_code}" "$@" 200>&-)" && curl_rc=0 || curl_rc=$?
   code="${code//$'\r'/}"
   if [[ "${curl_rc}" -ne 0 || -z "${code}" || "${code}" == "000" ]]; then
     echo "transport"
@@ -765,6 +800,7 @@ jq -e -n --argjson row "${SETTINGS_JSON}" --arg start "${START_AT}" --arg end "$
 BASE_LIMIT="$(jq -r '.base_limit_bytes' <<<"${SETTINGS_JSON}")"
 ADDON_LIMIT="$(jq -r '.addon_bytes' <<<"${SETTINGS_JSON}")"
 APPLIED_LIMIT="$(jq -r '.applied_limit_bytes' <<<"${SETTINGS_JSON}")"
+_traffic_lock_acquire "${PARENT_US_ID}"
 
 STAGE="payment"
 log "catalog_cost=${CATALOG_COST} addon_bytes=${ADDON_LIMIT}"

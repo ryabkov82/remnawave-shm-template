@@ -2,7 +2,8 @@
 """CREATE of remnawave_traffic_addon raises one existing user's limit.
 
 The template reads the paid purchase from the rendered withdraw and from
-user_services.settings. It does not use storage, locks, or its own state.
+user_services.settings. It does not use storage or its own state. The limit
+update shares a local flock with the main remnawave template.
 """
 
 from __future__ import annotations
@@ -497,7 +498,10 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
                 handle.write(script)
                 path = handle.name
             try:
-                return _run(path, env)
+                run_env = dict(env or {})
+                with tempfile.TemporaryDirectory(prefix="vff-lock-") as lock_dir:
+                    run_env.setdefault("TRAFFIC_LOCK_DIR", lock_dir)
+                    return _run(path, run_env)
             finally:
                 Path(path).unlink(missing_ok=True)
         finally:
@@ -1709,12 +1713,6 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(world.user["trafficLimitBytes"], BASE)
         self.assertEqual(len(_patches(world)), 1)
 
-    def test_limit_patch_has_no_shared_lock(self) -> None:
-        addon = (ROOT / "templates" / "shm-remnawave-traffic-addon.template.sh").read_text()
-        main = (ROOT / "templates" / "shm-remnawave.template.sh").read_text()
-        self.assertNotIn("flock", addon)
-        self.assertNotIn("storage/manage", addon)
-        self.assertNotIn("flock", main)
 
     def test_early_remove_retries_when_panel_or_patch_fails(self) -> None:
         period = "2026-11"

@@ -161,6 +161,10 @@ def _render(
     rows_raw: Optional[str] = None,
     withdraws_raw: Optional[str] = None,
     shm_tz: str = "UTC",
+    api_url: str = "https://shm.test",
+    panel_url: str = "https://panel.test",
+    us_id: str = PARENT,
+    inject_mocks: bool = True,
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
     # The live service-17 catalog is not part of this template.
@@ -168,8 +172,8 @@ def _render(
     replacements = {
         "{{ event_name }}": event,
         "{{ user.gen_session.id }}": "test-session",
-        "{{ config.api.url }}": "https://shm.test",
-        "{{ server.settings.remnawave.api }}": "https://panel.test",
+        "{{ config.api.url }}": api_url,
+        "{{ server.settings.remnawave.api }}": panel_url,
         "{{ server.settings.remnawave.token }}": "test-token",
         "{{ server.settings.remnawave.default_internal_squad_name }}": "Default-Squad",
         "{{ us.service.settings.remnawave.internal_squad_name }}": "",
@@ -180,7 +184,7 @@ def _render(
         "{{ us.service.settings.remnawave.hwid_device_limit }}": "",
         "{{ server.settings.remnawave.shm_tz }}": shm_tz,
         "{{ server.settings.remnawave.expire_safety_minutes }}": "0",
-        "{{ us.id }}": PARENT,
+        "{{ us.id }}": us_id,
         "{{ server.settings.remnawave.sanitize_username }}": "false",
         "{{ us.expire }}": "2026-12-31 23:59:59",
         "{{ us.service.category }}": category,
@@ -212,7 +216,9 @@ def _render(
     cut = text.find(marker)
     if cut < 0:
         raise AssertionError("could not find template case/start marker")
-    return text[:cut] + MOCKS + text[cut:]
+    if inject_mocks:
+        text = text[:cut] + MOCKS + text[cut:]
+    return text
 
 
 def _run(
@@ -245,6 +251,7 @@ def _run(
         env["PATCH_BODY"] = patch_body
         env["PANEL_FILE"] = panel_file
         env["TRAFFIC_ADDON_CLOCK_FILE"] = clock_file
+        env["TRAFFIC_LOCK_DIR"] = tmp
         proc = subprocess.run(
             ["bash", script],
             check=False,
