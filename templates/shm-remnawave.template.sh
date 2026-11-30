@@ -44,10 +44,13 @@
 # ACTIVATE, PROLONGATE and a new-user CREATE share
 # /run/lock/vff-traffic-<us.id>.lock with remnawave_traffic_addon, whose key
 # is parent_user_service_id. The lock is taken before the panel read and the
-# pack decision and held through the PATCH. It is released when this process
-# exits, including a failed command or a signal. The file is never removed.
-# The wait is at most 15s; the production SSH timeout is 60s. A missed lock
-# exits 1 and spool retries. This process must not take the lock twice.
+# pack decision and held through the PATCH. curl inherits fd 200, so the lock
+# stays until that request exits even if this shell is killed. Each Remnawave
+# request uses --max-time ${REMNAWAVE_HTTP_MAX_TIME:-20}. Storage keeps
+# ${REMNAWAVE_STORAGE_MAX_TIME:-15}. The file is never removed. The wait is
+# at most 15s; the production SSH timeout is 60s and is not raised here.
+# A missed lock exits 1 and spool retries. This process must not take the
+# lock twice.
 # A Remnawave write from outside these two templates is not covered. Client
 # usage can grow between this read and the PATCH; the event does not re-read
 # usage and does not change the limit it already chose because of that growth.
@@ -216,13 +219,18 @@ _auth_header() {
   echo "Authorization: Bearer ${REMNAWAVE_API_TOKEN}"
 }
 
-# HTTP helpers (Remnawave)
-# 200>&- so a panel call does not inherit the traffic lock. If this process
-# is killed, curl must not keep /run/lock/vff-traffic-*.lock held.
-_http_get()    { local p="$1"; shift; curl -skS -H "$(_auth_header)" "$@" "${PANEL_URL}${p}" 200>&-; }
-_http_post()   { local p="$1"; shift; curl -skS --fail-with-body -X POST -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}" 200>&-; }
-_http_patch()  { local p="$1"; shift; curl -skS --fail-with-body -X PATCH -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}" 200>&-; }
-_http_delete() { local p="$1"; shift; curl -skS --fail-with-body -X DELETE -H "$(_auth_header)" "$@" "${PANEL_URL}${p}" 200>&-; }
+# curl inherits fd 200. A killed shell therefore keeps the traffic lock until
+# the request ends. The cap is the same order as the addon template.
+_panel_max_time() {
+  local limit="${REMNAWAVE_HTTP_MAX_TIME:-20}"
+  [[ "${limit}" =~ ^[1-9][0-9]*$ ]] || fail "bad_http_timeout"
+  echo "${limit}"
+}
+
+_http_get()    { local p="$1"; shift; curl -skS --max-time "$(_panel_max_time)" -H "$(_auth_header)" "$@" "${PANEL_URL}${p}"; }
+_http_post()   { local p="$1"; shift; curl -skS --max-time "$(_panel_max_time)" --fail-with-body -X POST -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}"; }
+_http_patch()  { local p="$1"; shift; curl -skS --max-time "$(_panel_max_time)" --fail-with-body -X PATCH -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}"; }
+_http_delete() { local p="$1"; shift; curl -skS --max-time "$(_panel_max_time)" --fail-with-body -X DELETE -H "$(_auth_header)" "$@" "${PANEL_URL}${p}"; }
 
 # Helpers
 
@@ -289,9 +297,9 @@ _lookup_user_id_for_remove() {
   body_file="$(mktemp)" || fail "User lookup failed for ${username}: mktemp failed"
 
   http_code="$(
-    curl -skS -o "${body_file}" -w "%{http_code}" \
+    curl -skS --max-time "$(_panel_max_time)" -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
-      "${PANEL_URL}/api/users/by-username/${username}" 200>&-
+      "${PANEL_URL}/api/users/by-username/${username}"
   )" && curl_rc=0 || curl_rc=$?
 
   if [[ "${curl_rc}" -ne 0 ]]; then
@@ -1053,9 +1061,9 @@ _lookup_user_for_create() {
   body_file="$(mktemp)" || fail "User lookup failed for ${USERNAME}: mktemp failed"
 
   http_code="$(
-    curl -skS -o "${body_file}" -w "%{http_code}" \
+    curl -skS --max-time "$(_panel_max_time)" -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
-      "${PANEL_URL}/api/users/by-username/${USERNAME}" 200>&-
+      "${PANEL_URL}/api/users/by-username/${USERNAME}"
   )" && curl_rc=0 || curl_rc=$?
   http_code="${http_code//$'\r'/}"
 
@@ -1167,12 +1175,12 @@ _post_new_user() {
   body_file="$(mktemp)" || fail "Create user failed for ${USERNAME}: mktemp failed"
 
   http_code="$(
-    curl -skS -o "${body_file}" -w "%{http_code}" \
+    curl -skS --max-time "$(_panel_max_time)" -o "${body_file}" -w "%{http_code}" \
       -X POST \
       -H "$(_auth_header)" \
       -H 'Content-Type: application/json' \
       --data "${payload}" \
-      "${PANEL_URL}/api/users" 200>&-
+      "${PANEL_URL}/api/users"
   )" && curl_rc=0 || curl_rc=$?
   http_code="${http_code//$'\r'/}"
 
@@ -1224,7 +1232,7 @@ _storage_read_to() {
   code="$(
     curl -skS --max-time "$(_storage_time_limit)" -o "${dest}" -w "%{http_code}" \
       -H "session-id: ${SESSION_ID}" \
-      "$(_storage_url)" 200>&-
+      "$(_storage_url)"
   )" && curl_rc=0 || curl_rc=$?
   code="${code//$'\r'/}"
   if [[ "${curl_rc}" -ne 0 || -z "${code}" || "${code}" == "000" ]]; then
@@ -1242,7 +1250,7 @@ _storage_write() {
       -H "session-id: ${SESSION_ID}" \
       -H "Content-Type: application/json; charset=utf-8" \
       --data-binary @"${payload}" \
-      "$(_storage_url)" 200>&-
+      "$(_storage_url)"
   )" && curl_rc=0 || curl_rc=$?
   code="${code//$'\r'/}"
   if [[ "${curl_rc}" -ne 0 || -z "${code}" || "${code}" == "000" ]]; then
@@ -1393,9 +1401,9 @@ _save_create_subscription() {
   body_file="$(mktemp)" || fail "Subscription fetch failed for ${USERNAME_SANITIZED}: mktemp failed"
 
   http_code="$(
-    curl -skS -o "${body_file}" -w "%{http_code}" \
+    curl -skS --max-time "$(_panel_max_time)" -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
-      "${PANEL_URL}/api/subscriptions/by-username/${USERNAME_SANITIZED}" 200>&-
+      "${PANEL_URL}/api/subscriptions/by-username/${USERNAME_SANITIZED}"
   )" && curl_rc=0 || curl_rc=$?
   http_code="${http_code//$'\r'/}"
 
@@ -1457,7 +1465,7 @@ log "EVENT=${EVENT}"
 case "${EVENT}" in
   INIT)
     log "Check SHM API: ${API_URL}"
-    code="$(curl -sk -o /dev/null -w "%{http_code}" "${API_URL}/shm/v1/test" 200>&-)" || true
+    code="$(curl -sk -o /dev/null -w "%{http_code}" "${API_URL}/shm/v1/test")" || true
     [[ "${code}" == "200" ]] || fail "Incorrect SHM API URL: ${API_URL} (status ${code})"
     log "OK"
     ;;
@@ -1528,7 +1536,7 @@ case "${EVENT}" in
     fi
 
     log "Delete SHM key vpn_mrzb_{{ us.id }}"
-    curl -skS -X DELETE -H "session-id: ${SESSION_ID}" "${API_URL}/shm/v1/storage/manage/vpn_mrzb_{{ us.id }}" >/dev/null 200>&- || true
+    curl -skS -X DELETE -H "session-id: ${SESSION_ID}" "${API_URL}/shm/v1/storage/manage/vpn_mrzb_{{ us.id }}" >/dev/null || true
     log "done"
     ;;
 

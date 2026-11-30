@@ -51,6 +51,7 @@ class PanelState:
         self.events: List[Any] = []
         self.hold_user = ""
         self.hold_armed = False
+        self.hold_patch = False
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.fail_patch = False
@@ -159,6 +160,11 @@ class Handler(BaseHTTPRequestHandler):
                     break
         limit = body.get("trafficLimitBytes")
         state.add(("patch", username, limit))
+        if state.hold_patch:
+            state.blocked.set()
+            if not state.release.wait(20):
+                self._send(503, {"error": "hold timeout"})
+                return
         if state.fail_patch:
             self._send(500, {"error": "patch failed"})
             return
@@ -361,79 +367,82 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
                 self.assertEqual(patches[-1][2], TARGET)
                 self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
 
-    def test_shell_death_frees_the_lock_while_curl_completes_the_patch(self) -> None:
-        finished = threading.Event()
-        received: Dict[str, bytes] = {}
+    def _lock_held(self, parent: str = PARENT) -> bool:
+        path = Path(self.lock_dir) / f"vff-traffic-{parent}.lock"
+        probe = subprocess.run(["flock", "-n", str(path), "true"], check=False)
+        return probe.returncode != 0
 
-        class Hold(BaseHTTPRequestHandler):
-            def log_message(self, fmt: str, *args: Any) -> None:
+    def _wait_until_lock_free(self, parent: str = PARENT, timeout: float = 10) -> None:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self._lock_held(parent):
                 return
+            time.sleep(0.05)
+        self.fail("traffic lock stayed held after the HTTP request ended")
 
-            def do_PATCH(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0") or 0)
-                received["body"] = self.rfile.read(length)
-                received["seen"].set()
-                if not received["release"].wait(10):
-                    self.send_error(503)
-                    return
-                body = b'{"ok":true}'
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                finished.set()
-
-        received["seen"] = threading.Event()
-        received["release"] = threading.Event()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Hold)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
-        self.addCleanup(server.server_close)
-        host, port = server.server_address
-        lock = Path(self.lock_dir) / "vff-traffic-1.lock"
-        script = self._write(
-            "orphan.sh",
-            "\n".join(
-                [
-                    "#!/bin/bash",
-                    "set -euo pipefail",
-                    f'exec 200>>"{lock}"',
-                    "flock -w 5 200",
-                    "curl -sS --max-time 20 -X PATCH -H 'Content-Type: application/json' "
-                    f"--data '{{\"trafficLimitBytes\":{TARGET}}}' "
-                    f'"http://{host}:{port}/api/users" 200>&-',
-                    "",
-                ]
-            ),
-        )
-        proc = subprocess.Popen(
-            ["bash", script],
-            start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self.addCleanup(lambda: os.kill(proc.pid, signal.SIGKILL) if proc.poll() is None else None)
-        self.assertTrue(received["seen"].wait(5))
-        os.kill(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=5)
-        probe = subprocess.run(["flock", "-n", str(lock), "true"], check=False)
-        self.assertEqual(probe.returncode, 0)
-        curl_alive = any(
-            f"{host}:{port}" in line
+    def test_shell_death_during_patch_keeps_the_lock_until_curl_finishes(self) -> None:
+        state = self._serve({PARENT: TARGET})
+        state.hold_patch = True
+        env = self._env(CLOCK_ISO)
+        running = self._start(self._write("remove.sh", self._addon("REMOVE")), env)
+        self.assertTrue(state.blocked.wait(10), running.text())
+        # Signal only the shell. Closing its captured stderr would deliver
+        # SIGPIPE to the inherited curl and hide the lock it still holds.
+        os.kill(running.proc.pid, signal.SIGKILL)
+        running.proc.wait(timeout=5)
+        self.assertTrue(self._lock_held(), running.text())
+        alive = any(
+            self._base() in line and "curl" in line
             for line in subprocess.check_output(["ps", "-eo", "args"], text=True).splitlines()
         )
-        self.assertTrue(curl_alive)
-        received["release"].set()
-        self.assertTrue(finished.wait(5))
-        self.assertEqual(received["body"], f'{{"trafficLimitBytes":{TARGET}}}'.encode())
+        self.assertTrue(alive)
+        state.release.set()
+        self._wait_until_lock_free()
+        running.proc.stdout.close()
+        running.proc.stderr.close()
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
+        patches = [item for item in state.snapshot() if item[0] == "patch"]
+        self.assertEqual(patches[-1][2], BASE)
+
+    def test_http_timeout_releases_the_lock(self) -> None:
+        for name, event, key in (
+            ("addon", "REMOVE", "TRAFFIC_ADDON_HTTP_MAX_TIME"),
+            ("main", "ACTIVATE", "REMNAWAVE_HTTP_MAX_TIME"),
+        ):
+            with self.subTest(template=name):
+                if self.server is not None:
+                    self.server.shutdown()
+                    self.server.server_close()
+                    self.server = None
+                state = self._serve({PARENT: TARGET})
+                state.hold_user = f"us_{PARENT}"
+                state.hold_armed = True
+                env = self._env(CLOCK_ISO)
+                env[key] = "1"
+                script = self._addon("REMOVE") if event == "REMOVE" else self._parent_script("ACTIVATE")
+                running = self._start(self._write(f"{name}.sh", script), env)
+                try:
+                    self.assertTrue(state.blocked.wait(10), running.text())
+                    self.assertNotEqual(running.wait(timeout=10), 0, running.text())
+                finally:
+                    state.release.set()
+                self._wait_until_lock_free()
+                self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
+                self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
 
     def test_recorded_http_timeouts(self) -> None:
         addon = ADDON_TEMPLATE.read_text(encoding="utf-8")
         main = MAIN_TEMPLATE.read_text(encoding="utf-8")
+        self.assertNotIn("200>&-", addon)
+        self.assertNotIn("200>&-", main)
         self.assertIn("${TRAFFIC_ADDON_HTTP_MAX_TIME:-20}", addon)
+        self.assertIn("${REMNAWAVE_HTTP_MAX_TIME:-20}", main)
         self.assertIn("${REMNAWAVE_STORAGE_MAX_TIME:-15}", main)
         panel_patch = next(line for line in main.splitlines() if line.startswith("_http_patch()"))
-        self.assertNotIn("--max-time", panel_patch)
+        self.assertIn('--max-time "$(_panel_max_time)"', panel_patch)
+        for line in main.splitlines():
+            if "curl " in line and "PANEL_URL" in line:
+                self.assertIn("--max-time", line, line)
 
     def test_templates_take_one_lock_and_do_not_remove_the_file(self) -> None:
         addon = ADDON_TEMPLATE.read_text(encoding="utf-8")
@@ -596,7 +605,7 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(released.returncode, 0)
         self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
 
-    def test_killed_process_releases_the_lock(self) -> None:
+    def test_killed_process_keeps_the_lock_until_the_panel_read_ends(self) -> None:
         state = self._serve({PARENT: TARGET})
         env = self._env(CLOCK_ISO)
         state.hold_user = f"us_{PARENT}"
@@ -604,11 +613,15 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
         running = self._start(self._write("remove.sh", self._addon("REMOVE")), env)
         self.assertTrue(state.blocked.wait(10), running.text())
         path = Path(self.lock_dir) / f"vff-traffic-{PARENT}.lock"
-        running.kill()
-        state.release.set()
+        os.kill(running.proc.pid, signal.SIGKILL)
+        running.proc.wait(timeout=5)
         self.assertTrue(path.exists())
-        released = subprocess.run(["flock", "-n", str(path), "true"], check=False)
-        self.assertEqual(released.returncode, 0)
+        self.assertTrue(self._lock_held())
+        state.release.set()
+        self._wait_until_lock_free()
+        running.proc.stdout.close()
+        running.proc.stderr.close()
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
 
     def test_scheduled_remove_still_waits_for_the_reset(self) -> None:
         state = self._serve({PARENT: TARGET})

@@ -17,11 +17,12 @@
 #
 # CREATE и REMOVE берут /run/lock/vff-traffic-<parent_user_service_id>.lock
 # вместе с основным шаблоном remnawave (для него ключ — us.id). Захват стоит
-# до проверки оплаты, чтения панели и решения по лимиту и держится до выхода
-# процесса, включая PATCH и подтверждающее чтение. Файл блокировки не
-# удаляется. Ожидание не дольше 15 с; если flock не получен, код 1 и
-# level=temporary, spool повторяет задачу. Повторный захват в том же процессе
-# запрещён. Запись лимита через API Remnawave мимо этих двух шаблонов
+# до проверки оплаты, чтения панели и решения по лимиту. curl наследует fd 200,
+# поэтому блокировка держится до конца HTTP-запроса, даже если shell уже
+# завершён. Каждый запрос ограничен --max-time ${TRAFFIC_ADDON_HTTP_MAX_TIME:-20}.
+# Файл блокировки не удаляется. Ожидание не дольше 15 с; если flock не получен,
+# код 1 и level=temporary, spool повторяет задачу. Повторный захват в том же
+# процессе запрещён. Запись лимита через API Remnawave мимо этих двух шаблонов
 # блокировкой не покрыта. Рост usedTrafficBytes между чтением и PATCH
 # подтверждение принимает; уменьшение счётчика отклоняется.
 #
@@ -199,9 +200,8 @@ _curl_code() {
   local dest="$1"
   shift
   local code curl_rc
-  # 200>&- keeps this curl from inheriting the traffic lock. A killed shell
-  # must drop the lock even while the HTTP call is still running.
-  code="$(curl -sS --max-time "$(_max_time)" -o "${dest}" -w "%{http_code}" "$@" 200>&-)" && curl_rc=0 || curl_rc=$?
+  # curl inherits fd 200, so the traffic lock lasts until this request exits.
+  code="$(curl -sS --max-time "$(_max_time)" -o "${dest}" -w "%{http_code}" "$@")" && curl_rc=0 || curl_rc=$?
   code="${code//$'\r'/}"
   if [[ "${curl_rc}" -ne 0 || -z "${code}" || "${code}" == "000" ]]; then
     echo "transport"
