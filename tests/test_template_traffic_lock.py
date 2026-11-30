@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import threading
@@ -287,10 +288,17 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
             user_id=USER,
         )
 
-    def _parent_script(self, event: str, parent: str = PARENT) -> str:
+    def _parent_script(
+        self,
+        event: str,
+        parent: str = PARENT,
+        *,
+        status: str = "REMOVED",
+        expire: str = EARLY_EXPIRE,
+    ) -> str:
         text = render_parent(
             event=event,
-            rows=[_row(status="REMOVED", expire=EARLY_EXPIRE, parent=parent)],
+            rows=[_row(status=status, expire=expire, parent=parent)],
             withdraws=[parent_withdraw()],
             shm_tz="Europe/Moscow",
             api_url=self._base(),
@@ -329,6 +337,103 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
             if line.startswith("ERROR:"):
                 return line.split("ERROR:", 1)[-1].strip()
         return ""
+
+    def test_stale_history_reapplies_the_paid_total_after_early_remove(self) -> None:
+        state = self._serve({PARENT: TARGET})
+        env = self._env(CLOCK_ISO)
+        remove = self._start(self._write("remove.sh", self._addon("REMOVE")), env)
+        self.assertEqual(remove.wait(), 0, remove.text())
+        self.assertEqual(self._reason(remove.text()), "restored")
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
+        # The ordered expire is exactly period_ends_at, so this snapshot is not
+        # an early removal. It is what SHM would have rendered before REMOVE.
+        ordered_expire = "2026-12-01 03:20:00"
+        for event in ("ACTIVATE", "PROLONGATE"):
+            with self.subTest(event=event):
+                state.users[f"us_{PARENT}"]["trafficLimitBytes"] = BASE
+                script = self._write(
+                    f"{event.lower()}-stale.sh",
+                    self._parent_script(event, status="ACTIVE", expire=ordered_expire),
+                )
+                running = self._start(script, env)
+                self.assertEqual(running.wait(), 0, running.text())
+                patches = [item for item in state.snapshot() if item[0] == "patch"]
+                self.assertEqual(patches[-1][2], TARGET)
+                self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
+
+    def test_shell_death_frees_the_lock_while_curl_completes_the_patch(self) -> None:
+        finished = threading.Event()
+        received: Dict[str, bytes] = {}
+
+        class Hold(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                received["body"] = self.rfile.read(length)
+                received["seen"].set()
+                if not received["release"].wait(10):
+                    self.send_error(503)
+                    return
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                finished.set()
+
+        received["seen"] = threading.Event()
+        received["release"] = threading.Event()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Hold)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        host, port = server.server_address
+        lock = Path(self.lock_dir) / "vff-traffic-1.lock"
+        script = self._write(
+            "orphan.sh",
+            "\n".join(
+                [
+                    "#!/bin/bash",
+                    "set -euo pipefail",
+                    f'exec 200>>"{lock}"',
+                    "flock -w 5 200",
+                    "curl -sS --max-time 20 -X PATCH -H 'Content-Type: application/json' "
+                    f"--data '{{\"trafficLimitBytes\":{TARGET}}}' "
+                    f'"http://{host}:{port}/api/users" 200>&-',
+                    "",
+                ]
+            ),
+        )
+        proc = subprocess.Popen(
+            ["bash", script],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(lambda: os.kill(proc.pid, signal.SIGKILL) if proc.poll() is None else None)
+        self.assertTrue(received["seen"].wait(5))
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+        probe = subprocess.run(["flock", "-n", str(lock), "true"], check=False)
+        self.assertEqual(probe.returncode, 0)
+        curl_alive = any(
+            f"{host}:{port}" in line
+            for line in subprocess.check_output(["ps", "-eo", "args"], text=True).splitlines()
+        )
+        self.assertTrue(curl_alive)
+        received["release"].set()
+        self.assertTrue(finished.wait(5))
+        self.assertEqual(received["body"], f'{{"trafficLimitBytes":{TARGET}}}'.encode())
+
+    def test_recorded_http_timeouts(self) -> None:
+        addon = ADDON_TEMPLATE.read_text(encoding="utf-8")
+        main = MAIN_TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("${TRAFFIC_ADDON_HTTP_MAX_TIME:-20}", addon)
+        self.assertIn("${REMNAWAVE_STORAGE_MAX_TIME:-15}", main)
+        panel_patch = next(line for line in main.splitlines() if line.startswith("_http_patch()"))
+        self.assertNotIn("--max-time", panel_patch)
 
     def test_templates_take_one_lock_and_do_not_remove_the_file(self) -> None:
         addon = ADDON_TEMPLATE.read_text(encoding="utf-8")
