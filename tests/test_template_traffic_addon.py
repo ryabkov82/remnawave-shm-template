@@ -383,6 +383,8 @@ def _render(
         "{{ toJson(us.service_id) }}": json.dumps(int(fields.get("service_id", "17"))),
         "{{ toJson(us.service.category) }}": json.dumps(fields.get("category", "traffic-add-vff"), ensure_ascii=False),
         "{{ toJson(us.service.cost) }}": json.dumps(fields.get("cost", "150.00"), ensure_ascii=False),
+        "{{ toJson(us.expire) }}": "null" if "expire" not in fields else json.dumps(fields.get("expire"), ensure_ascii=False),
+        "{{ toJson(server.settings.remnawave.shm_tz) }}": json.dumps(fields.get("shm_tz", "Europe/Moscow"), ensure_ascii=False),
         "{{ toJson(us.settings) }}": json.dumps(settings, ensure_ascii=False),
         "{{ toJson(us.service.settings) }}": "null" if catalog is _NULL else json.dumps(catalog, ensure_ascii=False),
         "{{ toJson(us.withdraw.pairs) }}": json.dumps(withdraw, ensure_ascii=False),
@@ -1453,3 +1455,250 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(_reason(result), "restored")
         self.assertEqual(world.user["trafficLimitBytes"], BASE)
         self.assertEqual(len(_patches(world)), 1)
+
+    def _early(self, world: World, period: str = "2026-11", **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        _, end = _period_bounds(period)
+        return self._remove(
+            world,
+            _stamp_epoch(end) - 60,
+            expire=kwargs.pop("expire", "2026-11-30 15:53:36"),
+            shm_tz=kwargs.pop("shm_tz", "Europe/Moscow"),
+            **kwargs,
+        )
+
+    def test_early_remove_below_base_restores_saved_base(self) -> None:
+        period = "2026-11"
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = BASE - 1
+        world.user["lastTrafficResetAt"] = None
+        world.user["createdAt"] = "2026-11-23T08:10:27.000Z"
+        before = {
+            "expireAt": world.user["expireAt"],
+            "status": world.user["status"],
+            "strategy": world.user["trafficLimitStrategy"],
+            "hwid": world.user["hwidDeviceLimit"],
+            "uuid": world.user["vlessUuid"],
+            "used": world.user["userTraffic"]["usedTrafficBytes"],
+        }
+        result = self._early(world, period)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "restored")
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assertEqual(world.user["expireAt"], before["expireAt"])
+        self.assertEqual(world.user["status"], before["status"])
+        self.assertEqual(world.user["trafficLimitStrategy"], before["strategy"])
+        self.assertEqual(world.user["hwidDeviceLimit"], before["hwid"])
+        self.assertEqual(world.user["vlessUuid"], before["uuid"])
+        self.assertEqual(world.user["userTraffic"]["usedTrafficBytes"], before["used"])
+        self.assertEqual(len(_patches(world)), 1)
+        self.assertEqual(_patches(world)[0]["body"], {"username": f"us_{PARENT}", "trafficLimitBytes": BASE})
+        self.assert_clean(world, result)
+
+    def test_early_remove_at_base_boundary_restores(self) -> None:
+        period = "2026-11"
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = BASE
+        result = self._early(world, period)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "restored")
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assertEqual(world.user["userTraffic"]["usedTrafficBytes"], BASE)
+        self.assertEqual(len(_patches(world)), 1)
+
+    def test_early_remove_over_base_defers_until_reset(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = BASE + 1
+        result = self._early(world, period)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "usage_over_base")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+        world.user["lastTrafficResetAt"] = _period_bounds(period)[0].replace("Z", ".000Z")
+        deferred = self._remove(
+            world,
+            _stamp_epoch(end) + 60,
+            expire="2026-11-30 15:53:36",
+            shm_tz="Europe/Moscow",
+        )
+        self.assertEqual(deferred.returncode, 1, deferred.stdout + deferred.stderr)
+        self.assertEqual(_reason(deferred), "reset_not_confirmed")
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+        world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+        finished = self._remove(
+            world,
+            _stamp_epoch(end) + 60,
+            expire="2026-11-30 15:53:36",
+            shm_tz="Europe/Moscow",
+        )
+        self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+        self.assertEqual(_reason(finished), "restored")
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+
+    def test_early_remove_repeat_and_existing_base_do_not_patch(self) -> None:
+        period = "2026-11"
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = 1024
+        first = self._early(world, period)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(_reason(first), "restored")
+        again = self._early(world, period)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(_reason(again), "already_base")
+        self.assertEqual(len(_patches(world)), 1)
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+
+    def test_early_remove_keeps_unexpected_limit(self) -> None:
+        period = "2026-11"
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET + 5
+        result = self._early(world, period)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "limit_kept")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET + 5)
+
+    def test_early_remove_retries_when_panel_or_patch_fails(self) -> None:
+        period = "2026-11"
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.panel_failures = 1
+        result = self._early(world, period)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "panel_unavailable")
+        self.assertEqual(_patches(world), [])
+        lost = World(period)
+        lost.user["trafficLimitBytes"] = TARGET
+        lost.patch_status = 500
+        lost.apply_patch = False
+        failed = self._early(lost, period)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertEqual(_reason(failed), "panel_unavailable")
+        self.assertEqual(lost.user["trafficLimitBytes"], TARGET)
+        ignored = World(period)
+        ignored.user["trafficLimitBytes"] = TARGET
+        ignored.patch_status = 200
+        ignored.apply_patch = False
+        rejected = self._early(ignored, period)
+        self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+        self.assertEqual(_reason(rejected), "limit_not_restored")
+        self.assertEqual(ignored.user["trafficLimitBytes"], TARGET)
+        recovered = World(period)
+        recovered.user["trafficLimitBytes"] = TARGET
+        recovered.patch_status = 500
+        restored = self._early(recovered, period)
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+        self.assertEqual(_reason(restored), "restored")
+        self.assertEqual(recovered.user["trafficLimitBytes"], BASE)
+        self.assertEqual(len(_patches(recovered)), 1)
+
+    def test_unreadable_expire_is_not_an_early_removal(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        epoch = _stamp_epoch(end) - 60
+        cases = (
+            {"expire": "2026-02-31 00:00:00"},
+            {"expire": "2026-11-30T15:53:36Z"},
+            {"expire": "2026-13-01 00:00:00"},
+            {"expire": ""},
+            {"expire": "2026-11-30 15:53:36", "shm_tz": ""},
+            {"expire": "2026-11-30 15:53:36", "shm_tz": "Not/AZone"},
+            {"expire": "2026-12-01 03:20:00"},
+            {"expire": "2026-12-01 03:20:01"},
+        )
+        for fields in cases:
+            world = World(period)
+            world.user["trafficLimitBytes"] = TARGET
+            result = self._remove(world, epoch, **fields)
+            self.assertEqual(result.returncode, 1, f"{fields}\n{result.stdout}{result.stderr}")
+            self.assertEqual(_reason(result), "period_open", fields)
+            self.assertEqual(_patches(world), [])
+            self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_scheduled_remove_still_waits_for_the_reset(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["userTraffic"]["usedTrafficBytes"] = BASE + 1
+        world.user["lastTrafficResetAt"] = _period_bounds(period)[0].replace("Z", ".000Z")
+        waiting = self._remove(
+            world,
+            _stamp_epoch(end) + 60,
+            expire="2026-12-01 03:20:00",
+            shm_tz="Europe/Moscow",
+        )
+        self.assertEqual(waiting.returncode, 1, waiting.stdout + waiting.stderr)
+        self.assertEqual(_reason(waiting), "reset_not_confirmed")
+        self.assertEqual(_patches(world), [])
+        world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+        result = self._remove(
+            world,
+            _stamp_epoch(end) + 60,
+            expire="2026-12-01 03:20:00",
+            shm_tz="Europe/Moscow",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "restored")
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assertEqual(world.user["userTraffic"]["usedTrafficBytes"], BASE + 1)
+
+    def test_early_remove_does_not_lower_a_newer_paid_pack(self) -> None:
+        period = "2026-11"
+        newer, money = _grant("2026-12", "ACTIVE")
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        result = self._early(world, period, services=[newer], withdraws=[money])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "newer_pack")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_early_remove_waits_when_the_panel_period_or_usage_is_unreadable(self) -> None:
+        period = "2026-11"
+        stale = World(period)
+        stale.user["trafficLimitBytes"] = TARGET
+        stale.user["lastTrafficResetAt"] = None
+        stale.user["createdAt"] = "2026-10-02T00:00:00.000Z"
+        result = self._early(stale, period)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "period_not_confirmed")
+        self.assertEqual(_patches(stale), [])
+        blank = World(period)
+        blank.user["trafficLimitBytes"] = TARGET
+        blank.user.pop("userTraffic")
+        result = self._early(blank, period)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "usage_unreadable")
+        self.assertEqual(_patches(blank), [])
+        other = World(period)
+        other.user["trafficLimitBytes"] = TARGET
+        other.user["trafficLimitStrategy"] = "NO_RESET"
+        result = self._early(other, period)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "strategy_mismatch")
+        self.assertEqual(_patches(other), [])
+        self.assertEqual(other.user["trafficLimitStrategy"], "NO_RESET")
+
+    def test_early_remove_rejects_unpaid_and_foreign_parent(self) -> None:
+        period = "2026-11"
+        unpaid = World(period)
+        unpaid.user["trafficLimitBytes"] = TARGET
+        result = self._early(unpaid, period, withdraw=_withdraw(False))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "payment_not_confirmed")
+        self.assertEqual(_patches(unpaid), [])
+        foreign = World(period)
+        foreign.parent = _parent(user_id=USER + 9)
+        foreign.reveal_user_id = True
+        foreign.user["trafficLimitBytes"] = TARGET
+        result = self._early(foreign, period)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "parent_not_owned")
+        self.assertEqual(_patches(foreign), [])
+        self.assertEqual(foreign.user["trafficLimitBytes"], TARGET)

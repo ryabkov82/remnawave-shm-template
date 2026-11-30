@@ -106,9 +106,10 @@ def _row(
     expected: str = "150.00",
     base: int = BASE,
     addon: int = PACK,
+    expire: Optional[str] = None,
 ) -> Dict[str, Any]:
     start, end = _bounds(period)
-    return {
+    row = {
         "user_service_id": service_id,
         "user_id": int(USER),
         "service_id": 17,
@@ -125,6 +126,9 @@ def _row(
             "expected_amount": expected,
         },
     }
+    if expire is not None:
+        row["expire"] = expire
+    return row
 
 
 def _withdraw(
@@ -156,6 +160,7 @@ def _render(
     catalog: Any = None,
     rows_raw: Optional[str] = None,
     withdraws_raw: Optional[str] = None,
+    shm_tz: str = "UTC",
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
     # The live service-17 catalog is not part of this template.
@@ -173,7 +178,7 @@ def _render(
         "{{ us.service.settings.remnawave.traffic_limit_bytes }}": limit,
         "{{ us.service.settings.remnawave.traffic_limit_strategy }}": strategy,
         "{{ us.service.settings.remnawave.hwid_device_limit }}": "",
-        "{{ server.settings.remnawave.shm_tz }}": "UTC",
+        "{{ server.settings.remnawave.shm_tz }}": shm_tz,
         "{{ server.settings.remnawave.expire_safety_minutes }}": "0",
         "{{ us.id }}": PARENT,
         "{{ server.settings.remnawave.sanitize_username }}": "false",
@@ -507,6 +512,127 @@ class ParentAddonTests(unittest.TestCase):
         )
         self.assertEqual(result["code"], 0, result["stderr"])
         self.assertEqual(result["patch"]["trafficLimitBytes"], TARGET)
+
+    def test_early_removal_is_not_raised_back_to_the_paid_total(self) -> None:
+        row = _row(status="REMOVED", expire="2026-11-30 15:53:36")
+        for event in ("ACTIVATE", "PROLONGATE"):
+            result = _run(
+                event,
+                shm_tz="Europe/Moscow",
+                panel_limit=BASE,
+                clock="2026-11-30T13:00:00Z",
+                rows=[row],
+                withdraws=[_withdraw()],
+            )
+            self.assertEqual(result["code"], 0, result["stderr"])
+            self.assertEqual(result["patch"]["trafficLimitBytes"], BASE)
+            self.assertEqual(result["resets"], [])
+
+    def test_deferred_early_removal_keeps_the_paid_total(self) -> None:
+        row = _row(status="PROGRESS", expire="2026-11-30 15:53:36")
+        for event in ("ACTIVATE", "PROLONGATE"):
+            result = _run(
+                event,
+                shm_tz="Europe/Moscow",
+                panel_limit=TARGET,
+                clock="2026-11-30T13:00:00Z",
+                rows=[row],
+                withdraws=[_withdraw()],
+            )
+            self.assertEqual(result["code"], 0, result["stderr"])
+            self.assertEqual(result["patch"]["trafficLimitBytes"], TARGET)
+            self.assertEqual(result["resets"], [])
+        manual = _run(
+            "PROLONGATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=999,
+            clock="2026-11-30T13:00:00Z",
+            rows=[row],
+            withdraws=[_withdraw()],
+        )
+        self.assertEqual(manual["code"], 0, manual["stderr"])
+        self.assertEqual(manual["patch"]["trafficLimitBytes"], 999)
+
+    def test_scheduled_expire_keeps_the_pack_through_the_month(self) -> None:
+        alive = _row(status="ACTIVE", expire="2026-12-01 03:20:00")
+        during = _run(
+            "PROLONGATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=BASE,
+            clock="2026-11-30T12:00:00Z",
+            rows=[alive],
+            withdraws=[_withdraw()],
+        )
+        self.assertEqual(during["code"], 0, during["stderr"])
+        self.assertEqual(during["patch"]["trafficLimitBytes"], TARGET)
+        same_second = _run(
+            "ACTIVATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=BASE,
+            clock="2026-12-01T00:19:59Z",
+            rows=[alive],
+            withdraws=[_withdraw()],
+        )
+        self.assertEqual(same_second["code"], 0, same_second["stderr"])
+        self.assertEqual(same_second["patch"]["trafficLimitBytes"], TARGET)
+        one_second = _run(
+            "PROLONGATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=BASE,
+            clock="2026-12-01T00:19:59Z",
+            rows=[_row(status="REMOVED", expire="2026-12-01 03:19:59")],
+            withdraws=[_withdraw()],
+        )
+        self.assertEqual(one_second["code"], 0, one_second["stderr"])
+        self.assertEqual(one_second["patch"]["trafficLimitBytes"], BASE)
+        held = _run(
+            "PROLONGATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=BASE,
+            clock="2026-12-01T00:30:00Z",
+            reset="2026-11-01T00:20:00.000Z",
+            rows=[alive],
+            withdraws=[_withdraw()],
+        )
+        self.assertEqual(held["code"], 0, held["stderr"])
+        self.assertEqual(held["patch"]["trafficLimitBytes"], TARGET)
+
+    def test_unreadable_expire_is_not_treated_as_early(self) -> None:
+        result = _run(
+            "PROLONGATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=BASE,
+            rows=[_row(status="REMOVED", expire="not-a-date")],
+            withdraws=[_withdraw()],
+        )
+        self.assertEqual(result["code"], 0, result["stderr"])
+        self.assertEqual(result["patch"]["trafficLimitBytes"], TARGET)
+
+    def test_next_period_keeps_only_the_new_pack(self) -> None:
+        old = _row(period="2026-11", status="REMOVED", service_id=1, expire="2026-11-30 15:53:36")
+        new = _row(period="2026-12", status="ACTIVE", service_id=2)
+        carried = _run(
+            "PROLONGATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=BASE,
+            clock="2026-12-15T12:00:00Z",
+            reset="2026-12-01T00:20:00.000Z",
+            rows=[old, new],
+            withdraws=[_withdraw(1), _withdraw(2)],
+        )
+        self.assertEqual(carried["code"], 0, carried["stderr"])
+        self.assertEqual(carried["patch"]["trafficLimitBytes"], TARGET)
+        finished = _run(
+            "ACTIVATE",
+            shm_tz="Europe/Moscow",
+            panel_limit=TARGET,
+            clock="2026-12-15T12:00:00Z",
+            reset="2026-12-01T00:20:00.000Z",
+            rows=[old],
+            withdraws=[_withdraw(1)],
+        )
+        self.assertEqual(finished["code"], 0, finished["stderr"])
+        self.assertEqual(finished["patch"]["trafficLimitBytes"], BASE)
 
     def test_scalar_service_map_still_finds_the_pack(self) -> None:
         row = _row(status="REMOVED")

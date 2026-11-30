@@ -34,8 +34,13 @@
 # inside that IF, immediately before SSH, so other events and categories
 # do not query pack history and the SSH host does not receive an SHM token.
 # The current service-17 catalog does not cancel a pack already stored in
-# user_services.settings. CREATE, BLOCK, REMOVE, UPDATE, Friends Connect and
-# Premium keep the catalog limit. Traffic reset is unchanged.
+# user_services.settings. An addon whose expire is strictly before its
+# period_ends_at was removed by an administrator. Once its panel limit is
+# already the saved base, these events do not raise it again. While that
+# removal is still deferred and the panel limit is the saved total, they
+# leave the total in place. A missing or unreadable expire is not an early
+# removal. CREATE, BLOCK, REMOVE, UPDATE, Friends Connect and Premium keep
+# the catalog limit. Traffic reset is unchanged.
 # TRAFFIC_ADDON_CLOCK_FILE is a test seam and is unset in Production.
 # Unreadable pack history keeps the panel limit, including 0 (unlimited).
 # If that limit cannot be read, the script exits 1 and spool retries.
@@ -493,6 +498,30 @@ _now_epoch() {
   fi
 }
 
+# Epoch of a SHM civil timestamp in REMNAWAVE_SHM_TZ. Fails closed: a bad
+# zone, a shifted calendar date, or a non-canonical time is not an epoch.
+_shm_civil_epoch() {
+  local raw="$1" tz="$2" epoch back pattern
+  pattern='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
+  [[ "${raw}" =~ ${pattern} ]] || return 1
+  [[ "${tz}" =~ ^[A-Za-z0-9_+/-]+$ ]] || return 1
+  [[ "${tz}" != *..* && -e "/usr/share/zoneinfo/${tz}" ]] || return 1
+  epoch="$(TZ="${tz}" date -d "${raw}" +%s 2>/dev/null)" || return 1
+  [[ "${epoch}" =~ ^[0-9]+$ ]] || return 1
+  back="$(TZ="${tz}" date -d "@${epoch}" +'%Y-%m-%d %H:%M:%S' 2>/dev/null)" || return 1
+  [[ "${back}" == "${raw}" ]] || return 1
+  printf '%s\n' "${epoch}"
+}
+
+# 0 when expire is valid SHM local time strictly before the pack's UTC end.
+_expire_before_period_end() {
+  local raw="$1" end="$2" epoch end_epoch
+  [[ -n "${REMNAWAVE_SHM_TZ:-}" && "${REMNAWAVE_SHM_TZ}" != "null" ]] || return 1
+  epoch="$(_shm_civil_epoch "${raw}" "${REMNAWAVE_SHM_TZ}")" || return 1
+  end_epoch="$(date -u -d "${end}" +%s 2>/dev/null)" || return 1
+  (( epoch < end_epoch ))
+}
+
 # 0: the pack still belongs to the open Remnawave month.
 # 1: the pack is outside that month and its reset is already confirmed.
 # 2: the clock or the bounds cannot be read.
@@ -613,7 +642,7 @@ _addon_limit_decision() {
                 ) ] | length ) as $matches
               | ( [ $mine[] | select((.withdraw_date | type) == "string" and (.withdraw_date | length) > 0) ] | length ) as $dated
               | if $matches > 0 and (( $row.status | ascii_upcase ) == "ACTIVE" or ($row.status | ascii_upcase) == "REMOVED" or ($row.status | ascii_upcase) == "PROGRESS") then
-                  .items += [{kind:"grant", applied: ($row.settings.applied_limit_bytes | tostring), base: ($row.settings.base_limit_bytes | tostring), start:$row.settings.period_starts_at, end:$row.settings.period_ends_at}]
+                  .items += [{kind:"grant", applied: ($row.settings.applied_limit_bytes | tostring), base: ($row.settings.base_limit_bytes | tostring), start:$row.settings.period_starts_at, end:$row.settings.period_ends_at, expire:(if ($row.expire | type) == "string" then $row.expire else "" end)}]
                 elif $dated > 0 then
                   .items += [{kind:"bad", start:$row.settings.period_starts_at, end:$row.settings.period_ends_at}]
                 else . end
@@ -632,7 +661,8 @@ _addon_limit_decision() {
   fi
   local bad=0
   local grants=()
-  local line kind start end rc
+  local early=()
+  local line kind start end raw_expire item rc
   while IFS= read -r line; do
     [[ -n "${line}" ]] || continue
     kind="$(jq -r '.kind' <<<"${line}")" || { echo "preserve"; return 0; }
@@ -652,21 +682,46 @@ _addon_limit_decision() {
     if [[ "${kind}" == "bad" ]]; then
       bad=1
     elif [[ "${kind}" == "grant" ]]; then
-      grants+=("$(jq -r '.applied + ":" + .base' <<<"${line}")")
+      item="$(jq -r '.applied + ":" + .base' <<<"${line}")" || { echo "preserve"; return 0; }
+      raw_expire="$(jq -r '.expire // ""' <<<"${line}")" || { echo "preserve"; return 0; }
+      if _expire_before_period_end "${raw_expire}" "${end}"; then
+        early+=("${item}")
+      else
+        grants+=("${item}")
+      fi
     else
       echo "preserve"
       return 0
     fi
   done < <(jq -c '.items[]?' <<<"${classified}")
-  if [[ "${bad}" -ne 0 || "${#grants[@]}" -gt 1 ]]; then
+  if [[ "${bad}" -ne 0 || $(( ${#grants[@]} + ${#early[@]} )) -gt 1 ]]; then
     echo "preserve"
     return 0
   fi
-  if [[ "${#grants[@]}" -eq 0 ]]; then
+  if [[ "${#grants[@]}" -eq 0 && "${#early[@]}" -eq 0 ]]; then
     echo "use ${base}"
     return 0
   fi
   local applied settings_base
+  if [[ "${#early[@]}" -eq 1 ]]; then
+    applied="${early[0]%%:*}"
+    settings_base="${early[0]#*:}"
+    if [[ ! "${PANEL_TRAFFIC_LIMIT}" =~ ^[0-9]+$ ]]; then
+      fail "panel traffic limit is unreadable; refusing to replace it"
+    fi
+    # Deferred early removal still shows the paid total. Completed early
+    # removal already shows the saved base and must not be raised again.
+    if [[ "${PANEL_TRAFFIC_LIMIT}" == "${applied}" ]]; then
+      echo "use ${applied}"
+      return 0
+    fi
+    if [[ "${PANEL_TRAFFIC_LIMIT}" == "${settings_base}" ]]; then
+      echo "use ${settings_base}"
+      return 0
+    fi
+    echo "preserve"
+    return 0
+  fi
   applied="${grants[0]%%:*}"
   settings_base="${grants[0]#*:}"
   if [[ ! "${PANEL_TRAFFIC_LIMIT}" =~ ^[0-9]+$ ]]; then

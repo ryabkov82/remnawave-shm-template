@@ -6,7 +6,11 @@
 # существующего пользователя Remnawave us_<parent_user_service_id> до
 # абсолютного итога из user_services.settings этой покупки.
 # REMOVE возвращает сохранённую базу после конца периода и подтверждённого
-# сброса. Срок, статус и параметры подключения не меняются.
+# сброса. Досрочное административное удаление — это expire услуги строго
+# раньше period_ends_at. Пока период открыт, такая отмена возвращает базу
+# только если расход не выше базы. Иначе лимит сохраняется до штатного
+# сброса. Неразборчивый срок не считается досрочной отменой.
+# Срок, статус, расход и параметры подключения не меняются.
 #
 # Оплата читается из списания текущего экземпляра. Собственного состояния,
 # storage, подписи и блокировки у шаблона нет: результат — код выхода spool.
@@ -59,6 +63,14 @@ __SHM_CATEGORY__
 _RAW_COST="$(cat <<'__SHM_COST__'
 __SHM_JSON__{{ toJson(us.service.cost) }}
 __SHM_COST__
+)"
+_RAW_EXPIRE="$(cat <<'__SHM_EXPIRE__'
+__SHM_JSON__{{ toJson(us.expire) }}
+__SHM_EXPIRE__
+)"
+_RAW_SHM_TZ="$(cat <<'__SHM_TZ__'
+__SHM_JSON__{{ toJson(server.settings.remnawave.shm_tz) }}
+__SHM_TZ__
 )"
 
 SETTINGS_JSON="$(cat <<'__SHM_SETTINGS_JSON__'
@@ -475,8 +487,77 @@ _parent_kind() {
   ' "${file}"
 }
 
+# Civil SHM time in server.settings.remnawave.shm_tz. Empty output means the
+# value is missing, not a real zone, or not the same civil time after parsing.
+_shm_civil_epoch() {
+  local raw="$1" tz="$2" civil epoch back pattern
+  pattern='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
+  [[ "${raw}" =~ ${pattern} ]] || return 1
+  [[ "${tz}" =~ ^[A-Za-z0-9_+/-]+$ ]] || return 1
+  [[ "${tz}" != *..* && -e "/usr/share/zoneinfo/${tz}" ]] || return 1
+  civil="${raw}"
+  epoch="$(TZ="${tz}" date -d "${civil}" +%s 2>/dev/null)" || return 1
+  [[ "${epoch}" =~ ^[0-9]+$ ]] || return 1
+  back="$(TZ="${tz}" date -d "@${epoch}" +'%Y-%m-%d %H:%M:%S' 2>/dev/null)" || return 1
+  [[ "${back}" == "${civil}" ]] || return 1
+  printf '%s\n' "${epoch}"
+}
+
+_optional_text() {
+  local raw="$1"
+  raw="${raw#__SHM_JSON__}"
+  jq -r 'if type == "string" then . else "" end' <<<"${raw}" 2>/dev/null || true
+}
+
+# 0 only when us.expire is strictly earlier than the purchase period end.
+# A missing zone, an equal timestamp, or any parse failure is not early.
+_removal_is_early() {
+  local end_epoch="$1" raw tz expire_epoch
+  raw="$(_optional_text "${_RAW_EXPIRE}")"
+  tz="$(_optional_text "${_RAW_SHM_TZ}")"
+  [[ -n "${raw}" && -n "${tz}" ]] || return 1
+  expire_epoch="$(_shm_civil_epoch "${raw}" "${tz}")" || return 1
+  [[ "${end_epoch}" =~ ^[0-9]+$ ]] || return 1
+  (( expire_epoch < end_epoch ))
+}
+
+_used_bytes() {
+  local panel="$1" used
+  used="$(jq -r '
+    if (.response.usedTrafficBytes | type) == "number" then (.response.usedTrafficBytes | tostring)
+    elif (.response.userTraffic.usedTrafficBytes | type) == "number" then (.response.userTraffic.usedTrafficBytes | tostring)
+    else "" end
+  ' "${panel}" 2>/dev/null)" || return 1
+  [[ "${used}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${used}"
+}
+
+_subscription_unchanged() {
+  local before="$1" after="$2" used="$3"
+  jq -e --arg expire "$(jq -r '.response.expireAt // ""' "${before}")" \
+        --arg strategy "$(jq -r '.response.trafficLimitStrategy // ""' "${before}")" \
+        --arg status "$(jq -r '.response.status // ""' "${before}")" \
+        --arg hwid "$(jq -r 'if .response.hwidDeviceLimit == null then "" else (.response.hwidDeviceLimit | tostring) end' "${before}")" \
+        --argjson used "${used}" '
+      .response as $user
+      | ($user.expireAt // "") == $expire
+      and ($user.trafficLimitStrategy // "") == $strategy
+      and ($user.status // "") == $status
+      and (if $user.hwidDeviceLimit == null then "" else ($user.hwidDeviceLimit | tostring) end) == $hwid
+      and (
+        if ($user.usedTrafficBytes | type) == "number" then $user.usedTrafficBytes
+        elif ($user.userTraffic.usedTrafficBytes | type) == "number" then $user.userTraffic.usedTrafficBytes
+        else -1 end
+      ) == $used
+    ' "${after}" >/dev/null
+}
+
 _restore_base() {
-  local body dest code panel limit user_id username
+  local before="${1:-}"
+  local body dest code panel limit user_id username before_used
+  if [[ -n "${before}" ]]; then
+    before_used="$(_used_bytes "${before}")" || stop_temporary "usage_unreadable"
+  fi
   PATCH_ID="${PANEL_ID}"
   body="$(_tmp)"
   jq -n --arg username "us_${PARENT_US_ID}" --argjson trafficLimitBytes "${BASE_LIMIT}" \
@@ -494,6 +575,9 @@ _restore_base() {
   username="$(jq -r '.response.username // empty' "${panel}")"
   [[ "${user_id}" == "${PATCH_ID}" && "${username}" == "us_${PARENT_US_ID}" ]] || stop_permanent "panel_user_mismatch"
   if [[ "${limit}" == "${BASE_LIMIT}" ]]; then
+    if [[ -n "${before}" ]] && ! _subscription_unchanged "${before}" "${panel}" "${before_used}"; then
+      stop_temporary "panel_changed"
+    fi
     log "base_limit_bytes=${BASE_LIMIT} restored"
     echo "RESULT level=ok reason=restored" >&2
     exit 0
@@ -504,11 +588,55 @@ _restore_base() {
   stop_temporary "limit_not_restored"
 }
 
+# Open-period administrator removal. The caller has already checked payment,
+# parent ownership, and that the panel user exists.
+_finish_early_open() {
+  local panel="$1" now_epoch="$2"
+  local status decision now_iso used
+  STAGE="early_remove"
+  PANEL_USERNAME="$(jq -r '.response.username // empty' "${panel}")"
+  PANEL_ID="$(jq -r '.response.id // empty' "${panel}")"
+  PANEL_LIMIT="$(jq -r '.response.trafficLimitBytes | tonumber? // empty' "${panel}")"
+  PANEL_STRATEGY="$(jq -r '.response.trafficLimitStrategy // empty' "${panel}")"
+  [[ "${PANEL_USERNAME}" == "us_${PARENT_US_ID}" ]] || stop_permanent "panel_username_mismatch"
+  [[ "${PANEL_ID}" =~ ^[1-9][0-9]*$ ]] || stop_temporary "panel_malformed"
+  [[ "${PANEL_LIMIT}" =~ ^[0-9]+$ ]] || stop_temporary "panel_malformed"
+  [[ "${PANEL_STRATEGY}" == "MONTH" ]] || stop_permanent "strategy_mismatch"
+  now_iso="$(date -u -d "@${now_epoch}" +%Y-%m-%dT%H:%M:%SZ)"
+  decision="$(_other_live_pack "${now_iso}")" || stop_temporary "history_unreadable"
+  if [[ "${decision}" == "block" ]]; then
+    echo "RESULT level=ok reason=newer_pack" >&2
+    exit 0
+  fi
+  [[ "${decision}" == "clear" ]] || stop_temporary "history_unreadable"
+  status="$(_period_status "${panel}")"
+  [[ "${status}" == "open" ]] || stop_temporary "${status}"
+  if [[ "${PANEL_LIMIT}" == "${BASE_LIMIT}" ]]; then
+    echo "RESULT level=ok reason=already_base" >&2
+    exit 0
+  fi
+  if [[ "${PANEL_LIMIT}" != "${APPLIED_LIMIT}" ]]; then
+    echo "RESULT level=ok reason=limit_kept" >&2
+    exit 0
+  fi
+  used="$(_used_bytes "${panel}")" || stop_temporary "usage_unreadable"
+  if (( used > BASE_LIMIT )); then
+    stop_temporary "usage_over_base"
+  fi
+  _restore_base "${panel}"
+}
+
 _finish_remove() {
-  local now_epoch end_epoch parent_file parent_code reason panel reset_at reset_epoch decision now_iso
+  local now_epoch end_epoch early parent_file parent_code reason panel reset_at reset_epoch decision now_iso
   now_epoch="$(_now_epoch)"
   end_epoch="$(_epoch "${END_AT}")" || stop_temporary "period_bounds"
-  if (( now_epoch < end_epoch )); then
+  early=0
+  if _removal_is_early "${end_epoch}"; then
+    early=1
+  fi
+  # A normal pack stays until period_ends_at. An unreadable expire stays on
+  # this path as well, so it cannot be mistaken for an administrator cancel.
+  if (( now_epoch < end_epoch && early == 0 )); then
     stop_temporary "period_open"
   fi
   parent_file="$(_tmp)" || stop_temporary "shm_io"
@@ -539,6 +667,11 @@ _finish_remove() {
   fi
   if [[ "${reason}" == "deleted" ]]; then
     stop_temporary "parent_unconfirmed"
+  fi
+  # After the period ends, a previously deferred early removal uses the same
+  # confirmed-reset gate as a pack that lived until period_ends_at.
+  if (( early == 1 && now_epoch < end_epoch )); then
+    _finish_early_open "${panel}" "${now_epoch}"
   fi
   reset_at="$(jq -r 'if (.response.lastTrafficResetAt | type) == "string" then .response.lastTrafficResetAt else "" end' "${panel}")"
   [[ -n "${reset_at}" ]] || stop_temporary "reset_not_confirmed"
