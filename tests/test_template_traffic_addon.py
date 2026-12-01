@@ -68,6 +68,7 @@ def _grant(period: str, status: str, us_id: int = 99002) -> tuple[Dict[str, Any]
         "user_id": USER,
         "service_id": 17,
         "status": status,
+        "expire": "2099-01-01 03:20:00",
         "settings": {
             "purchase_id": "abcdef0123456789abcdef0123456789",
             "parent_user_service_id": PARENT,
@@ -235,6 +236,9 @@ class World:
         self.live_withdraws: Optional[List[Dict[str, Any]]] = None
         self.history_status = 200
         self.force_page_size = 0
+        self.omit_withdraw_items = False
+        self.withdraw_items: Optional[List[int]] = None
+        self.repeat_withdraw_page = False
         self.jump_clock_on = ""
         self.clock_jump_to = 0
         self.clock_file = ""
@@ -301,12 +305,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 rows = list(world.live_withdraws or [])
                 size = world.force_page_size if world.force_page_size else limit
-                self._send(200, {
-                    "items": len(rows),
-                    "limit": limit,
-                    "offset": offset,
-                    "data": rows[offset:offset + size],
-                })
+                page_no = sum(1 for call in world.calls if call["path"] == path) - 1
+                data = rows[:size] if world.repeat_withdraw_page else rows[offset:offset + size]
+                payload: Dict[str, Any] = {"limit": limit, "offset": offset, "data": data}
+                if not world.omit_withdraw_items:
+                    if world.withdraw_items is None:
+                        payload["items"] = len(rows)
+                    else:
+                        payload["items"] = world.withdraw_items[min(page_no, len(world.withdraw_items) - 1)]
+                self._send(200, payload)
                 return
             if path == "/shm/v1/user/service":
                 params = parse_qs(query, keep_blank_values=True)
@@ -685,7 +692,7 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
         result = self._remove(world, _stamp_epoch(end) + 3600, services=[standard], withdraws=[])
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(_reason(result), "history_unreadable")
+        self.assertEqual(_reason(result), "history_stale")
         self.assertEqual(_patches(world), [])
         self.assertEqual(world.user["trafficLimitBytes"], TARGET)
 
@@ -765,14 +772,16 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(_patches(missed), [])
 
     def test_07c_hidden_user_id_still_grants_the_owned_parent(self) -> None:
-        world = World("2026-11")
+        period = "2026-11"
+        inside = int(datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc).timestamp())
+        world = World(period)
         owned = _parent(user_id=763)["data"][0]
         owned["user_service_id"] = 2699
         other = dict(owned)
         other["user_service_id"] = 7742
         world.parent = {"data": [other, owned]}
         world.user["username"] = "us_2699"
-        settings = _settings("2026-11")
+        settings = _settings(period)
         settings["parent_user_service_id"] = 2699
         result = self._execute(
             world,
@@ -780,6 +789,7 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
             withdraw=PRODUCTION_WITHDRAW,
             us_id="11450",
             user_id="763",
+            env=self._fixed_clock(inside),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(_reason(result), "applied")
@@ -1040,11 +1050,15 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assert_clean(world, second)
 
     def test_period_boundary_before_patch_does_not_grant(self) -> None:
-        period = _open_period()
-        end = datetime.strptime(_period_bounds(period)[1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        period = "2026-11"
+        start, end = _period_bounds(period)
+        inside = _stamp_epoch(start) + 3600
         world = World(period)
         world.jump_clock_on = "reread"
-        result = self._execute(world, env=self._clock(world, int(end.timestamp())))
+        env = self._fixed_clock(inside)
+        world.clock_file = env["TRAFFIC_ADDON_CLOCK_FILE"]
+        world.clock_jump_to = _stamp_epoch(end)
+        result = self._execute(world, env=env)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(_reason(result), "period_closed")
         self.assertEqual(_patches(world), [])
@@ -1356,6 +1370,110 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(_reason(result), "newer_pack")
         self.assertEqual(_patches(retry), [])
         self.assertEqual(retry.user["trafficLimitBytes"], TARGET)
+
+    def _finished_remove(self, period: str = "2026-11") -> tuple[World, int]:
+        _, end = _period_bounds(period)
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+        return world, _stamp_epoch(end) + 60
+
+    def test_remove_rejects_a_repeated_withdraw_page(self) -> None:
+        world, epoch = self._finished_remove()
+        first = _withdraw(True)
+        second = _withdraw(True, user_service_id=99009)
+        second["withdraw_id"] = 775509
+        world.live_withdraws = [first, second]
+        world.repeat_withdraw_page = True
+        env = self._fixed_clock(epoch)
+        env["SHM_LIST_LIMIT"] = "1"
+        result = self._execute(world, env=env, event="REMOVE", services=[], withdraws=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "history_stale")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_remove_rejects_a_changed_withdraw_total(self) -> None:
+        world, epoch = self._finished_remove()
+        first = _withdraw(True)
+        second = _withdraw(True, user_service_id=99009)
+        second["withdraw_id"] = 775509
+        world.live_withdraws = [first, second]
+        world.withdraw_items = [2, 3]
+        env = self._fixed_clock(epoch)
+        env["SHM_LIST_LIMIT"] = "1"
+        result = self._execute(world, env=env, event="REMOVE", services=[], withdraws=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "history_stale")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_remove_rejects_an_incomplete_withdraw_page_cap(self) -> None:
+        world, epoch = self._finished_remove()
+        rows = []
+        for number in range(21):
+            row = _withdraw(True)
+            row["withdraw_id"] = 880000 + number
+            rows.append(row)
+        world.live_withdraws = rows
+        env = self._fixed_clock(epoch)
+        env["SHM_LIST_LIMIT"] = "1"
+        result = self._execute(world, env=env, event="REMOVE", services=[], withdraws=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "history_stale")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_remove_rejects_a_withdraw_page_without_items(self) -> None:
+        world, epoch = self._finished_remove()
+        world.live_withdraws = [_withdraw(True)]
+        world.omit_withdraw_items = True
+        result = self._remove(world, epoch, services=[], withdraws=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "history_stale")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_remove_rejects_a_live_pack_without_expire(self) -> None:
+        world, epoch = self._finished_remove()
+        newer, money = _grant("2026-12", "ACTIVE")
+        del newer["expire"]
+        world.live_services = [newer]
+        world.live_withdraws = [money]
+        result = self._remove(world, epoch, services=[newer], withdraws=[money])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "history_stale")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_null_or_empty_expire_still_blocks_a_newer_pack(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        for raw in (None, ""):
+            newer, money = _grant("2026-12", "ACTIVE")
+            newer["expire"] = raw
+            world = World(period)
+            world.user["trafficLimitBytes"] = TARGET
+            world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+            result = self._remove(
+                world, _stamp_epoch(end) + 60, services=[newer], withdraws=[money]
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(_reason(result), "newer_pack")
+            self.assertEqual(_patches(world), [])
+            self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+
+    def test_malformed_withdrawal_does_not_restore_the_base(self) -> None:
+        world, epoch = self._finished_remove()
+        bad = _withdraw(True, user_service_id=99009)
+        bad["withdraw_id"] = 775509
+        bad["total"] = "150.00 RUB"
+        world.live_withdraws = [bad]
+        result = self._remove(world, epoch, services=[], withdraws=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "history_stale")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
 
     def test_remove_does_not_lower_paid_progress_of_the_new_period(self) -> None:
         period = "2026-11"

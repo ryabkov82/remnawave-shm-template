@@ -59,6 +59,9 @@ class PanelState:
         self.history_withdraws: List[Dict[str, Any]] = []
         self.history_status = 200
         self.force_page_size = 0
+        self.omit_withdraw_items = False
+        self.withdraw_items: Optional[List[int]] = None
+        self.repeat_withdraw_page = False
 
     def add(self, event: Any) -> None:
         with self.lock:
@@ -148,12 +151,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             rows = state.history_withdraws
             size = state.force_page_size if state.force_page_size else limit
-            self._send(200, {
-                "items": len(rows),
-                "limit": limit,
-                "offset": offset,
-                "data": rows[offset:offset + size],
-            })
+            page_no = sum(1 for event in state.snapshot() if event[0] == "withdraw") - 1
+            data = rows[:size] if state.repeat_withdraw_page else rows[offset:offset + size]
+            payload: Dict[str, Any] = {"limit": limit, "offset": offset, "data": data}
+            if not state.omit_withdraw_items:
+                if state.withdraw_items is None:
+                    payload["items"] = len(rows)
+                else:
+                    payload["items"] = state.withdraw_items[min(page_no, len(state.withdraw_items) - 1)]
+            self._send(200, payload)
             return
         if parsed.path.startswith("/api/users/by-username/"):
             username = parsed.path.rsplit("/", 1)[-1]
@@ -708,19 +714,22 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
     def test_withdrawals_are_read_across_pages(self) -> None:
         state = self._serve({PARENT: BASE})
         state.users[f"us_{PARENT}"]["lastTrafficResetAt"] = "2026-11-01T00:20:00.000Z"
-        state.force_page_size = 1
+        first = parent_withdraw(99002)
+        second = parent_withdraw()
+        first["withdraw_id"] = 775502
+        second["withdraw_id"] = 775501
         state.history_rows = [
             {"user_service_id": 99002, "service_id": 17, "status": "REMOVED", "expire": EARLY_EXPIRE},
             {"user_service_id": 99001, "service_id": 17, "status": "ACTIVE", "expire": "2026-12-01 03:20:00"},
         ]
-        state.history_withdraws = [parent_withdraw(99002), parent_withdraw()]
+        state.history_withdraws = [first, second]
         script = render_parent(
             event="ACTIVATE",
             rows=[
                 _row(period="2026-10", status="REMOVED", service_id=99002, expire=EARLY_EXPIRE),
                 _row(status="ACTIVE", expire="2026-12-01 03:20:00"),
             ],
-            withdraws=[parent_withdraw(99002), parent_withdraw()],
+            withdraws=[first, second],
             shm_tz="Europe/Moscow",
             api_url=self._base(),
             panel_url=self._base(),
@@ -729,7 +738,101 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
         needle = 'date -u -d "$(<"${TRAFFIC_ADDON_CLOCK_FILE}")" +%s'
         script = script.replace(needle, 'date -u -d "$(<"${PARENT_CLOCK_FILE}")" +%s', 1)
         env = self._env(CLOCK_ISO)
+        env["SHM_LIST_LIMIT"] = "1"
         running = self._start(self._write("pages.sh", script), env)
         self.assertEqual(running.wait(), 0, running.text())
         self.assertGreaterEqual(sum(1 for item in state.snapshot() if item[0] == "withdraw"), 2)
         self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
+
+    def _paid_parent(self, state: PanelState) -> None:
+        state.users[f"us_{PARENT}"]["lastTrafficResetAt"] = "2026-11-01T00:20:00.000Z"
+        state.history_rows = [{
+            "user_service_id": 99001,
+            "service_id": 17,
+            "status": "ACTIVE",
+            "expire": "2026-12-01 03:20:00",
+        }]
+        state.history_withdraws = [parent_withdraw()]
+
+    def _activate_paid(self, name: str, state: PanelState) -> Running:
+        env = self._env(CLOCK_ISO)
+        env["SHM_LIST_LIMIT"] = "1"
+        script = self._parent_script("ACTIVATE", status="ACTIVE", expire="2026-12-01 03:20:00")
+        return self._start(self._write(name, script), env)
+
+    def test_repeated_withdraw_page_does_not_change_the_limit(self) -> None:
+        state = self._serve({PARENT: BASE})
+        self._paid_parent(state)
+        extra = parent_withdraw(99009)
+        extra["withdraw_id"] = 775509
+        state.history_withdraws.append(extra)
+        state.repeat_withdraw_page = True
+        running = self._activate_paid("repeat.sh", state)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertIn("addon history refresh failed", running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
+
+    def test_withdraw_total_must_stay_the_same_across_pages(self) -> None:
+        state = self._serve({PARENT: BASE})
+        self._paid_parent(state)
+        extra = parent_withdraw(99009)
+        extra["withdraw_id"] = 775509
+        state.history_withdraws.append(extra)
+        state.withdraw_items = [2, 3]
+        running = self._activate_paid("shift.sh", state)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
+
+    def test_withdraw_page_cap_does_not_change_the_limit(self) -> None:
+        state = self._serve({PARENT: BASE})
+        self._paid_parent(state)
+        state.history_withdraws = []
+        for number in range(21):
+            row = parent_withdraw()
+            row["withdraw_id"] = 880000 + number
+            state.history_withdraws.append(row)
+        running = self._activate_paid("cap.sh", state)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
+
+    def test_withdraw_page_without_items_does_not_change_the_limit(self) -> None:
+        state = self._serve({PARENT: BASE})
+        self._paid_parent(state)
+        state.omit_withdraw_items = True
+        running = self._activate_paid("omit.sh", state)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
+
+    def test_missing_expire_does_not_change_the_limit(self) -> None:
+        state = self._serve({PARENT: BASE})
+        self._paid_parent(state)
+        del state.history_rows[0]["expire"]
+        running = self._activate_paid("expire.sh", state)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
+
+    def test_null_or_empty_expire_is_not_an_early_removal(self) -> None:
+        for raw in (None, ""):
+            state = self._serve({PARENT: BASE})
+            self._paid_parent(state)
+            state.history_rows[0]["expire"] = raw
+            running = self._activate_paid(f"blank-{raw!r}.sh", state)
+            self.assertEqual(running.wait(), 0, running.text())
+            self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
+
+    def test_malformed_withdrawal_is_not_skipped(self) -> None:
+        state = self._serve({PARENT: BASE})
+        self._paid_parent(state)
+        bad = parent_withdraw(99009)
+        bad["withdraw_id"] = 775509
+        bad["total"] = "150.00 RUB"
+        state.history_withdraws.append(bad)
+        running = self._activate_paid("bad-money.sh", state)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)

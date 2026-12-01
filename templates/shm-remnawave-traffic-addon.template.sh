@@ -458,6 +458,7 @@ _history_page_limit() {
 
 _refresh_addon_history() {
   local rows_json kind id dest code encoded page items count offset pages limit
+  local expected page_items
   local live='[]' paid='[]' merged
   rows_json="${ADDON_SERVICES_JSON#__SHM_JSON__}"
   if [[ -z "${rows_json//[[:space:]]/}" ]]; then
@@ -495,7 +496,10 @@ _refresh_addon_history() {
     if ! jq -e --arg id "${id}" '
       (.data | type) == "array" and (.data | length) == 1
       and (.data[0].user_service_id | tostring) == $id
-      and (.data[0].status | type) == "string" and (.data[0].status | length) > 0
+      and ((.data[0].service_id | tostring) == "17")
+      and ((.data[0].status) as $status
+        | ["INIT","NOT PAID","PROGRESS","ACTIVE","BLOCK","REMOVED","ERROR"] | index($status) != null)
+      and (.data[0] | has("expire"))
       and ((.data[0].expire == null) or ((.data[0].expire | type) == "string"))
     ' "${dest}" >/dev/null; then
       stop_temporary "history_stale"
@@ -507,7 +511,7 @@ _refresh_addon_history() {
   encoded="$(jq -rn '{service_id: 17} | @uri')" || stop_temporary "history_stale"
   offset=0
   pages=0
-  items=""
+  expected=""
   while (( pages < 20 )); do
     dest="$(_tmp)" || stop_temporary "history_stale"
     code="$(_curl_code "${dest}" -H "session-id: ${SESSION_ID}" \
@@ -516,29 +520,53 @@ _refresh_addon_history() {
       stop_temporary "history_stale"
     fi
     if ! jq -e '
+      def money:
+        (if type == "number" then tostring elif type == "string" then . else "" end)
+        | test("^[0-9]+(\\.[0-9]{1,2})?$");
       (.data | type) == "array"
-      and all(.data[]; type == "object" and ((.user_service_id | tostring) | test("^[1-9][0-9]*$")))
-      and ((.items == null) or ((.items | type) == "number" and (.items | floor) == .items and .items >= 0))
+      and (.items | type) == "number" and (.items | floor) == .items and .items >= 0
+      and all(.data[];
+        type == "object"
+        and ((.user_service_id | tostring) | test("^[1-9][0-9]*$"))
+        and ((.service_id | tostring) == "17")
+        and (.withdraw_id | type) == "number" and (.withdraw_id | floor) == .withdraw_id and .withdraw_id > 0
+        and (.user_id | type) == "number" and (.user_id | floor) == .user_id and .user_id > 0
+        and (.withdraw_date | type) == "string" and (.withdraw_date | length) > 0
+        and (.total | money))
+      and (([.data[].withdraw_id] | unique | length) == (.data | length))
     ' "${dest}" >/dev/null; then
       stop_temporary "history_stale"
     fi
     page="$(jq -c '.data' "${dest}")" || stop_temporary "history_stale"
-    items="$(jq -r 'if .items == null then "" else (.items | tostring) end' "${dest}")" || stop_temporary "history_stale"
+    page_items="$(jq -r '.items | tostring' "${dest}")" || stop_temporary "history_stale"
     count="$(jq -r 'length' <<<"${page}")" || stop_temporary "history_stale"
+    if [[ -z "${expected}" ]]; then
+      expected="${page_items}"
+    elif [[ "${expected}" != "${page_items}" ]]; then
+      stop_temporary "history_stale"
+    fi
+    if (( count > limit || offset + count > expected )); then
+      stop_temporary "history_stale"
+    fi
+    if (( count < limit && offset + count != expected )); then
+      stop_temporary "history_stale"
+    fi
+    if ! jq -e -n --argjson page "${page}" --argjson paid "${paid}" '
+      all($page[]; . as $row | all($paid[]; .withdraw_id != $row.withdraw_id))
+    ' >/dev/null; then
+      stop_temporary "history_stale"
+    fi
     paid="$(jq -c --argjson page "${page}" '. + $page' <<<"${paid}")" || stop_temporary "history_stale"
     pages=$((pages + 1))
     offset=$((offset + count))
-    if [[ -n "${items}" && "${offset}" -ge "${items}" ]]; then
+    if (( offset == expected )); then
       break
     fi
-    if [[ -z "${items}" && "${count}" -lt "${limit}" ]]; then
-      break
-    fi
-    if [[ "${count}" -eq 0 ]]; then
-      break
+    if (( count == 0 )); then
+      stop_temporary "history_stale"
     fi
   done
-  if [[ -n "${items}" && "${offset}" -lt "${items}" ]]; then
+  if [[ -z "${expected}" ]] || (( offset != expected )); then
     stop_temporary "history_stale"
   fi
   merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" '
@@ -551,11 +579,19 @@ _refresh_addon_history() {
     def dated: (.withdraw_date | type) == "string" and (.withdraw_date | length) > 0;
     ($rows | map(.user_service_id | tostring)) as $ids
     | (reduce $live[] as $row ({}; .[$row.user_service_id | tostring] = $row)) as $by
+    | if any($paid[];
+        ((.service_id | tostring) != "17")
+        or ((.withdraw_id | type) != "number")
+        or ((.user_id | type) != "number")
+        or ((.withdraw_date | type) != "string")
+        or ((.withdraw_date | length) == 0)
+        or ((.total | cents) < 0)
+      ) then error("withdraw") else . end
     | [ $paid[] | select(
         ((.user_service_id | tostring) as $id | ($ids | index($id)) == null)
         and ($self == "" or (.user_service_id | tostring) != $self)
         and dated
-        and ((.service_id == null) or ((.service_id | tostring) == "17"))
+        and ((.service_id | tostring) == "17")
         and ((.total | cents) > 0)
       ) ] as $unknown
     | if ($unknown | length) > 0 then error("unknown") else . end
