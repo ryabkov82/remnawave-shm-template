@@ -443,6 +443,135 @@ _panel_optional() {
   echo "${dest}"
 }
 
+# Настройки покупки приходят из Template Toolkit. Spool заново разбирает
+# шаблон на каждой попытке, внутри SSH send. После общего flock срок, статус
+# и списания читаются пользовательским API. settings остаются из снимка:
+# пользовательский API их не отдаёт. Записи сопоставляются по user_service_id.
+# Неизвестный оплаченный пакет и нечитаемый ответ — временная ошибка.
+# Устаревший снимок при этом не используется.
+_history_page_limit() {
+  local limit="${SHM_LIST_LIMIT:-100}"
+  [[ "${limit}" =~ ^[1-9][0-9]*$ ]] || stop_temporary "history_stale"
+  (( limit <= 1000 )) || stop_temporary "history_stale"
+  printf '%s\n' "${limit}"
+}
+
+_refresh_addon_history() {
+  local rows_json kind id dest code encoded page items count offset pages limit
+  local live='[]' paid='[]' merged
+  rows_json="${ADDON_SERVICES_JSON#__SHM_JSON__}"
+  if [[ -z "${rows_json//[[:space:]]/}" ]]; then
+    rows_json='[]'
+  fi
+  kind="$(jq -r '
+    if type == "array" then
+      if any(.[]; (type != "object")
+        or ((.user_service_id | tostring) | test("^[1-9][0-9]*$") | not)
+        or (.settings | type) != "object") then "bad"
+      elif (map(.user_service_id | tostring) | unique | length) != length then "bad"
+      else "ok" end
+    elif type == "object"
+      and ((.user_service_id | tostring) | test("^[1-9][0-9]*$"))
+      and (.settings | type) == "object" then "one"
+    else "bad" end
+  ' <<<"${rows_json}" 2>/dev/null)" || kind="bad"
+  if [[ "${kind}" == "bad" ]]; then
+    return 2
+  fi
+  if [[ "${kind}" == "one" ]]; then
+    rows_json="$(jq -c '[.]' <<<"${rows_json}")" || stop_temporary "history_stale"
+  fi
+  limit="$(_history_page_limit)"
+  while IFS= read -r id; do
+    [[ -n "${id}" ]] || continue
+    dest="$(_tmp)" || stop_temporary "history_stale"
+    encoded="$(jq -rn --arg id "${id}" '{user_service_id: ($id | tonumber)} | @uri')" \
+      || stop_temporary "history_stale"
+    code="$(_curl_code "${dest}" -H "session-id: ${SESSION_ID}" \
+      "${API_URL}/shm/v1/user/service?filter=${encoded}")"
+    if [[ "${code}" != "200" ]]; then
+      stop_temporary "history_stale"
+    fi
+    if ! jq -e --arg id "${id}" '
+      (.data | type) == "array" and (.data | length) == 1
+      and (.data[0].user_service_id | tostring) == $id
+      and (.data[0].status | type) == "string" and (.data[0].status | length) > 0
+      and ((.data[0].expire == null) or ((.data[0].expire | type) == "string"))
+    ' "${dest}" >/dev/null; then
+      stop_temporary "history_stale"
+    fi
+    live="$(jq -c --argjson row "$(jq -c '.data[0] | {user_service_id, status, expire}' "${dest}")" '. + [$row]' <<<"${live}")" \
+      || stop_temporary "history_stale"
+  done < <(jq -r '.[].user_service_id' <<<"${rows_json}")
+
+  encoded="$(jq -rn '{service_id: 17} | @uri')" || stop_temporary "history_stale"
+  offset=0
+  pages=0
+  items=""
+  while (( pages < 20 )); do
+    dest="$(_tmp)" || stop_temporary "history_stale"
+    code="$(_curl_code "${dest}" -H "session-id: ${SESSION_ID}" \
+      "${API_URL}/shm/v1/user/withdraw?limit=${limit}&offset=${offset}&filter=${encoded}")"
+    if [[ "${code}" != "200" ]]; then
+      stop_temporary "history_stale"
+    fi
+    if ! jq -e '
+      (.data | type) == "array"
+      and all(.data[]; type == "object" and ((.user_service_id | tostring) | test("^[1-9][0-9]*$")))
+      and ((.items == null) or ((.items | type) == "number" and (.items | floor) == .items and .items >= 0))
+    ' "${dest}" >/dev/null; then
+      stop_temporary "history_stale"
+    fi
+    page="$(jq -c '.data' "${dest}")" || stop_temporary "history_stale"
+    items="$(jq -r 'if .items == null then "" else (.items | tostring) end' "${dest}")" || stop_temporary "history_stale"
+    count="$(jq -r 'length' <<<"${page}")" || stop_temporary "history_stale"
+    paid="$(jq -c --argjson page "${page}" '. + $page' <<<"${paid}")" || stop_temporary "history_stale"
+    pages=$((pages + 1))
+    offset=$((offset + count))
+    if [[ -n "${items}" && "${offset}" -ge "${items}" ]]; then
+      break
+    fi
+    if [[ -z "${items}" && "${count}" -lt "${limit}" ]]; then
+      break
+    fi
+    if [[ "${count}" -eq 0 ]]; then
+      break
+    fi
+  done
+  if [[ -n "${items}" && "${offset}" -lt "${items}" ]]; then
+    stop_temporary "history_stale"
+  fi
+  merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" '
+    def cents:
+      (if type == "number" then tostring elif type == "string" then . else "" end) as $t
+      | if ($t | test("^[0-9]+(\\.[0-9]{1,2})?$")) then
+          $t | capture("^(?<w>[0-9]+)(?:\\.(?<f>[0-9]{1,2}))?$") as $p
+          | ($p.w | tonumber) * 100 + ((($p.f // "") + "00")[0:2] | tonumber)
+        else -1 end;
+    def dated: (.withdraw_date | type) == "string" and (.withdraw_date | length) > 0;
+    ($rows | map(.user_service_id | tostring)) as $ids
+    | (reduce $live[] as $row ({}; .[$row.user_service_id | tostring] = $row)) as $by
+    | [ $paid[] | select(
+        ((.user_service_id | tostring) as $id | ($ids | index($id)) == null)
+        and ($self == "" or (.user_service_id | tostring) != $self)
+        and dated
+        and ((.service_id == null) or ((.service_id | tostring) == "17"))
+        and ((.total | cents) > 0)
+      ) ] as $unknown
+    | if ($unknown | length) > 0 then error("unknown") else . end
+    | [ $rows[] | . as $row
+        | ($by[$row.user_service_id | tostring]) as $cur
+        | if $cur == null then error("missing")
+          else .status = $cur.status
+            | .expire = (if ($cur.expire | type) == "string" then $cur.expire else "" end)
+          end
+      ]
+    | {services: ., withdraws: $paid}
+  ')" || stop_temporary "history_stale"
+  ADDON_SERVICES_JSON="$(jq -c '.services' <<<"${merged}")" || stop_temporary "history_stale"
+  ADDON_WITHDRAWS_JSON="$(jq -c '.withdraws' <<<"${merged}")" || stop_temporary "history_stale"
+}
+
 _other_live_pack() {
   local now_iso="$1" rows withdraws
   rows="${ADDON_SERVICES_JSON#__SHM_JSON__}"
@@ -676,6 +805,14 @@ _finish_remove() {
   # this path as well, so it cannot be mistaken for an administrator cancel.
   if (( now_epoch < end_epoch && early == 0 )); then
     stop_temporary "period_open"
+  fi
+  local refresh_rc=0
+  set +e
+  _refresh_addon_history
+  refresh_rc=$?
+  set -e
+  if [[ "${refresh_rc}" -ne 0 && "${refresh_rc}" -ne 2 ]]; then
+    stop_temporary "history_stale"
   fi
   parent_file="$(_tmp)" || stop_temporary "shm_io"
   parent_code="$(_curl_code "${parent_file}" -H "session-id: ${SESSION_ID}" \

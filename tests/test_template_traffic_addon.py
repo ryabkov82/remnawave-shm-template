@@ -231,6 +231,10 @@ class World:
         self.apply_patch = True
         self.applied_patches = 0
         self.parent_status = 200
+        self.live_services: Optional[List[Dict[str, Any]]] = None
+        self.live_withdraws: Optional[List[Dict[str, Any]]] = None
+        self.history_status = 200
+        self.force_page_size = 0
         self.jump_clock_on = ""
         self.clock_jump_to = 0
         self.clock_file = ""
@@ -288,13 +292,49 @@ class Handler(BaseHTTPRequestHandler):
         world = self.world
         with world.lock:
             world.record(method, path, body, query)
+            if path == "/shm/v1/user/withdraw":
+                params = parse_qs(query, keep_blank_values=True)
+                offset = int(params.get("offset", ["0"])[0])
+                limit = int(params.get("limit", ["100"])[0])
+                if world.history_status != 200:
+                    self._send(world.history_status, {"error": "history"})
+                    return
+                rows = list(world.live_withdraws or [])
+                size = world.force_page_size if world.force_page_size else limit
+                self._send(200, {
+                    "items": len(rows),
+                    "limit": limit,
+                    "offset": offset,
+                    "data": rows[offset:offset + size],
+                })
+                return
             if path == "/shm/v1/user/service":
+                params = parse_qs(query, keep_blank_values=True)
+                filt: Dict[str, Any] = {}
+                if "filter" in params:
+                    try:
+                        loaded = json.loads(params["filter"][0])
+                    except json.JSONDecodeError:
+                        loaded = {}
+                    filt = loaded if isinstance(loaded, dict) else {}
+                wanted = filt.get("user_service_id")
+                if wanted is not None:
+                    live = [
+                        row for row in (world.live_services or [])
+                        if isinstance(row, dict) and str(row.get("user_service_id")) == str(wanted)
+                    ]
+                    if live:
+                        if world.history_status != 200:
+                            self._send(world.history_status, {"error": "history"})
+                            return
+                        public = {key: value for key, value in live[0].items() if key != "settings"}
+                        self._send(200, {"items": 1, "limit": 1, "offset": 0, "data": [public]})
+                        return
                 if world.parent_status != 200:
                     self._send(world.parent_status, {"error": "down"})
                     return
                 rows = world.parent.get("data") if isinstance(world.parent, dict) else None
                 rows = list(rows) if isinstance(rows, list) else []
-                params = parse_qs(query, keep_blank_values=True)
                 if "filter" in params:
                     try:
                         filt = json.loads(params["filter"][0])
@@ -482,6 +522,10 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         withdraws: Any = _UNSET,
         **fields: str,
     ) -> subprocess.CompletedProcess[str]:
+        if world.live_services is None:
+            world.live_services = services if isinstance(services, list) else []
+        if world.live_withdraws is None:
+            world.live_withdraws = withdraws if isinstance(withdraws, list) else []
         server = _start(world)
         host, port = server.server_address
         try:
@@ -1288,6 +1332,30 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(_reason(result), "newer_pack")
         self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         self.assertEqual(_patches(world), [])
+
+    def test_remove_does_not_restore_over_an_unknown_december_pack(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        newer, money = _grant("2026-12", "ACTIVE")
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+        world.live_services = [newer]
+        world.live_withdraws = [money]
+        result = self._remove(world, _stamp_epoch(end) + 60, services=[], withdraws=[])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "history_stale")
+        self.assertIn("level=temporary", result.stderr)
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+        retry = World(period)
+        retry.user["trafficLimitBytes"] = TARGET
+        retry.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+        result = self._remove(retry, _stamp_epoch(end) + 60, services=[newer], withdraws=[money])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "newer_pack")
+        self.assertEqual(_patches(retry), [])
+        self.assertEqual(retry.user["trafficLimitBytes"], TARGET)
 
     def test_remove_does_not_lower_paid_progress_of_the_new_period(self) -> None:
         period = "2026-11"

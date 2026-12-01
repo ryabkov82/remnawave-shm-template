@@ -67,6 +67,11 @@ _http_delete() {
   echo "DELETE $1" >> "${CALL_LOG}"
   printf '%s' '{"response":{"ok":true}}'
 }
+
+_refresh_addon_history() {
+  echo "SHM refresh" >> "${CALL_LOG}"
+  return 0
+}
 """
 
 

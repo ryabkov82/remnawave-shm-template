@@ -55,6 +55,10 @@ class PanelState:
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.fail_patch = False
+        self.history_rows: List[Dict[str, Any]] = []
+        self.history_withdraws: List[Dict[str, Any]] = []
+        self.history_status = 200
+        self.force_page_size = 0
 
     def add(self, event: Any) -> None:
         with self.lock:
@@ -122,9 +126,34 @@ class Handler(BaseHTTPRequestHandler):
         state = self.state
         if parsed.path == "/shm/v1/user/service":
             filt = json.loads(parse_qs(parsed.query)["filter"][0])
-            parent = int(filt["user_service_id"])
-            state.add(("shm", parent))
-            self._send(200, state.parents[parent])
+            wanted = int(filt["user_service_id"])
+            state.add(("shm", wanted))
+            if state.history_status != 200:
+                self._send(state.history_status, {"error": "history"})
+                return
+            for row in state.history_rows:
+                if int(row["user_service_id"]) == wanted:
+                    public = {key: value for key, value in row.items() if key != "settings"}
+                    self._send(200, {"items": 1, "limit": 1, "offset": 0, "data": [public]})
+                    return
+            self._send(200, state.parents[wanted])
+            return
+        if parsed.path == "/shm/v1/user/withdraw":
+            params = parse_qs(parsed.query)
+            offset = int(params.get("offset", ["0"])[0])
+            limit = int(params.get("limit", ["100"])[0])
+            state.add(("withdraw", offset, limit))
+            if state.history_status != 200:
+                self._send(state.history_status, {"error": "history"})
+                return
+            rows = state.history_withdraws
+            size = state.force_page_size if state.force_page_size else limit
+            self._send(200, {
+                "items": len(rows),
+                "limit": limit,
+                "offset": offset,
+                "data": rows[offset:offset + size],
+            })
             return
         if parsed.path.startswith("/api/users/by-username/"):
             username = parsed.path.rsplit("/", 1)[-1]
@@ -344,8 +373,18 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
                 return line.split("ERROR:", 1)[-1].strip()
         return ""
 
-    def test_stale_history_reapplies_the_paid_total_after_early_remove(self) -> None:
+    def _arm_parent_history(self, state: PanelState) -> None:
+        state.history_rows = [{
+            "user_service_id": 99001,
+            "service_id": 17,
+            "status": "REMOVED",
+            "expire": EARLY_EXPIRE,
+        }]
+        state.history_withdraws = [parent_withdraw()]
+
+    def test_stale_history_keeps_the_base_after_early_remove(self) -> None:
         state = self._serve({PARENT: TARGET})
+        self._arm_parent_history(state)
         env = self._env(CLOCK_ISO)
         remove = self._start(self._write("remove.sh", self._addon("REMOVE")), env)
         self.assertEqual(remove.wait(), 0, remove.text())
@@ -364,8 +403,8 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
                 running = self._start(script, env)
                 self.assertEqual(running.wait(), 0, running.text())
                 patches = [item for item in state.snapshot() if item[0] == "patch"]
-                self.assertEqual(patches[-1][2], TARGET)
-                self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
+                self.assertEqual(patches[-1][2], BASE)
+                self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], BASE)
 
     def _lock_held(self, parent: str = PARENT) -> bool:
         path = Path(self.lock_dir) / f"vff-traffic-{parent}.lock"
@@ -415,6 +454,8 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
                     self.server.server_close()
                     self.server = None
                 state = self._serve({PARENT: TARGET})
+                if event != "REMOVE":
+                    self._arm_parent_history(state)
                 state.hold_user = f"us_{PARENT}"
                 state.hold_armed = True
                 env = self._env(CLOCK_ISO)
@@ -458,6 +499,7 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
 
     def test_activate_then_early_remove_finishes_at_the_base(self) -> None:
         state = self._serve({PARENT: TARGET})
+        self._arm_parent_history(state)
         env = self._env(CLOCK_ISO)
         activate = self._write("activate.sh", self._parent_script("ACTIVATE"))
         remove = self._write("remove.sh", self._addon("REMOVE"))
@@ -472,6 +514,7 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
 
     def test_early_remove_then_activate_does_not_raise_the_limit(self) -> None:
         state = self._serve({PARENT: TARGET})
+        self._arm_parent_history(state)
         env = self._env(CLOCK_ISO)
         remove = self._write("remove.sh", self._addon("REMOVE"))
         activate = self._write("activate.sh", self._parent_script("ACTIVATE"))
@@ -491,6 +534,7 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
                     self.server.server_close()
                     self.server = None
                 state = self._serve({PARENT: TARGET})
+                self._arm_parent_history(state)
                 env = self._env(CLOCK_ISO)
                 first = self._parent_script("PROLONGATE") if first_name == "PROLONGATE" else self._addon("REMOVE")
                 second = self._addon("REMOVE") if second_name == "REMOVE" else self._parent_script("PROLONGATE")
@@ -639,3 +683,53 @@ class TrafficLockTests(DisableEnvProxiesMixin, TestCase):
         self.assertTrue(path.exists())
         released = subprocess.run(["flock", "-n", str(path), "true"], check=False)
         self.assertEqual(released.returncode, 0)
+
+    def test_unknown_paid_pack_does_not_change_the_limit(self) -> None:
+        state = self._serve({PARENT: TARGET})
+        self._arm_parent_history(state)
+        state.history_withdraws.append(parent_withdraw(99009))
+        env = self._env(CLOCK_ISO)
+        running = self._start(self._write("activate.sh", self._parent_script("ACTIVATE")), env)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertIn("addon history refresh failed", running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
+
+    def test_history_refresh_failure_does_not_change_the_limit(self) -> None:
+        state = self._serve({PARENT: TARGET})
+        self._arm_parent_history(state)
+        state.history_status = 500
+        env = self._env(CLOCK_ISO)
+        running = self._start(self._write("prolongate.sh", self._parent_script("PROLONGATE")), env)
+        self.assertEqual(running.wait(), 1, running.text())
+        self.assertEqual([item for item in state.snapshot() if item[0] == "patch"], [])
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
+
+    def test_withdrawals_are_read_across_pages(self) -> None:
+        state = self._serve({PARENT: BASE})
+        state.users[f"us_{PARENT}"]["lastTrafficResetAt"] = "2026-11-01T00:20:00.000Z"
+        state.force_page_size = 1
+        state.history_rows = [
+            {"user_service_id": 99002, "service_id": 17, "status": "REMOVED", "expire": EARLY_EXPIRE},
+            {"user_service_id": 99001, "service_id": 17, "status": "ACTIVE", "expire": "2026-12-01 03:20:00"},
+        ]
+        state.history_withdraws = [parent_withdraw(99002), parent_withdraw()]
+        script = render_parent(
+            event="ACTIVATE",
+            rows=[
+                _row(period="2026-10", status="REMOVED", service_id=99002, expire=EARLY_EXPIRE),
+                _row(status="ACTIVE", expire="2026-12-01 03:20:00"),
+            ],
+            withdraws=[parent_withdraw(99002), parent_withdraw()],
+            shm_tz="Europe/Moscow",
+            api_url=self._base(),
+            panel_url=self._base(),
+            inject_mocks=False,
+        )
+        needle = 'date -u -d "$(<"${TRAFFIC_ADDON_CLOCK_FILE}")" +%s'
+        script = script.replace(needle, 'date -u -d "$(<"${PARENT_CLOCK_FILE}")" +%s', 1)
+        env = self._env(CLOCK_ISO)
+        running = self._start(self._write("pages.sh", script), env)
+        self.assertEqual(running.wait(), 0, running.text())
+        self.assertGreaterEqual(sum(1 for item in state.snapshot() if item[0] == "withdraw"), 2)
+        self.assertEqual(state.users[f"us_{PARENT}"]["trafficLimitBytes"], TARGET)
