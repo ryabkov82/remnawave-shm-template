@@ -944,6 +944,42 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         self.assert_clean(world, result)
 
+    def test_fixed_clock_cycle_create_prolongate_remove(self) -> None:
+        from tests.test_template_parent_addon import _row
+        from tests.test_template_parent_addon import _run
+        from tests.test_template_parent_addon import _withdraw as parent_withdraw
+
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        clock = "2026-11-26T12:00:00Z"
+        handle = tempfile.NamedTemporaryFile("w", delete=False)
+        handle.write(str(_stamp_epoch(clock)))
+        handle.close()
+        self.addCleanup(Path(handle.name).unlink, missing_ok=True)
+        env = {"TRAFFIC_ADDON_CLOCK_FILE": handle.name}
+        world = World(period)
+        created = self._execute(world, env=env)
+        self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+        replay = self._execute(world, env=env)
+        self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+        self.assertEqual(len(_patches(world)), 1)
+        prolonged = _run(
+            "PROLONGATE",
+            panel_limit=TARGET,
+            clock=clock,
+            rows=[_row(status="ACTIVE")],
+            withdraws=[parent_withdraw()],
+        )
+        self.assertEqual(prolonged["code"], 0, prolonged["stderr"])
+        self.assertEqual(prolonged["patch"]["trafficLimitBytes"], TARGET)
+        self.assertEqual(prolonged["resets"], [])
+        world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+        removed = self._remove(world, _stamp_epoch(end) + 3600)
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assertEqual(_reason(removed), "restored")
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+
     def test_19_paid_pack_keeps_its_volume_after_the_catalog_changes(self) -> None:
         period = _open_period()
         world = World(period)
