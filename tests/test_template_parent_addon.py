@@ -425,6 +425,17 @@ class ParentAddonTests(unittest.TestCase):
         self.assertEqual(promo["code"], 0, promo["stderr"])
         self.assertEqual(promo["patch"]["trafficLimitBytes"], 322122547200)
 
+    def test_ambiguous_catalog_does_not_lower_a_paid_pack(self) -> None:
+        result = _run(
+            "PROLONGATE",
+            panel_limit=TARGET,
+            match_mode="ambiguous",
+            rows=[_row(status="ACTIVE")],
+            withdraws=[_withdraw()],
+        )
+        self.assertEqual(result["code"], 0, result["stderr"])
+        self.assertEqual(result["patch"]["trafficLimitBytes"], TARGET)
+
     def test_missing_catalog_link_keeps_a_paid_pack(self) -> None:
         paid = dict(rows=[_row(status="ACTIVE")], withdraws=[_withdraw()])
         for service_id, category in (("3", "vpn-mz-test"), ("10", "vpn-mz-fc"), ("31", "vpn-gamma")):
