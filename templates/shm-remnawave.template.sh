@@ -683,8 +683,10 @@ _pack_applies_now() {
 # the user API. Settings stay from the rendering: the user API does not
 # return them. One user_service_id is one purchase. An unknown paid pack, a
 # missing row, or a response we cannot read is a temporary failure. The
-# stale snapshot is not used as a fallback. Non-MONTH tariffs and parents
-# with no single matching addon never reach the history query.
+# stale snapshot is not used as a fallback. A parent with no catalog link
+# still refreshes every rendered purchase by that row's own service id, so a
+# payment that landed after the render is visible. An empty unlinked render
+# cannot prove that a pack is absent. Non-MONTH tariffs never reach the query.
 _history_page_limit() {
   local limit="${SHM_LIST_LIMIT:-100}"
   [[ "${limit}" =~ ^[1-9][0-9]*$ ]] || fail "bad_history_limit"
@@ -694,9 +696,13 @@ _history_page_limit() {
 
 _refresh_addon_history() {
   local rows_json kind id dest code encoded page items count offset pages limit
-  local expected page_items
-  local live='[]' paid='[]' merged
-  [[ "${ADDON_SERVICE_ID}" =~ ^[1-9][0-9]*$ ]] || return 2
+  local expected page_items row_service bound filter_service merge_addon
+  local live='[]' paid='[]' merged unlinked=0 filters=()
+  if [[ "${ADDON_MATCH_MODE}" == "unlinked" ]]; then
+    unlinked=1
+  elif [[ ! "${ADDON_SERVICE_ID}" =~ ^[1-9][0-9]*$ ]]; then
+    return 2
+  fi
   rows_json="${ADDON_SERVICES_JSON#__SHM_JSON__}"
   if [[ -z "${rows_json//[[:space:]]/}" ]]; then
     rows_json='[]'
@@ -719,9 +725,18 @@ _refresh_addon_history() {
   if [[ "${kind}" == "one" ]]; then
     rows_json="$(jq -c '[.]' <<<"${rows_json}")" || fail "addon history refresh failed"
   fi
+  if [[ "${unlinked}" -eq 1 ]]; then
+    if ! jq -e 'type == "array" and length > 0 and all(.[]; (.service_id | tostring) | test("^[1-9][0-9]*$"))' <<<"${rows_json}" >/dev/null; then
+      return 2
+    fi
+  fi
   limit="$(_history_page_limit)"
-  while IFS= read -r id; do
+  while IFS=$'\t' read -r id row_service; do
     [[ -n "${id}" ]] || continue
+    bound="${ADDON_SERVICE_ID}"
+    if [[ "${unlinked}" -eq 1 ]]; then
+      bound="${row_service}"
+    fi
     dest="$(mktemp)" || fail "addon history refresh failed"
     encoded="$(jq -rn --arg id "${id}" '{user_service_id: ($id | tonumber)} | @uri')" || {
       rm -f "${dest}"
@@ -735,7 +750,7 @@ _refresh_addon_history() {
       rm -f "${dest}"
       fail "addon history refresh failed"
     fi
-    if ! jq -e --arg id "${id}" --arg addon "${ADDON_SERVICE_ID}" '
+    if ! jq -e --arg id "${id}" --arg addon "${bound}" '
       (.data | type) == "array" and (.data | length) == 1
       and (.data[0].user_service_id | tostring) == $id
       and ((.data[0].service_id | tostring) == $addon)
@@ -752,9 +767,15 @@ _refresh_addon_history() {
       fail "addon history refresh failed"
     }
     rm -f "${dest}"
-  done < <(jq -r '.[].user_service_id' <<<"${rows_json}")
+  done < <(jq -r '.[] | [(.user_service_id | tostring), (.service_id | tostring)] | @tsv' <<<"${rows_json}")
 
-  encoded="$(jq -rn --arg addon "${ADDON_SERVICE_ID}" '{service_id: ($addon | tonumber)} | @uri')" || fail "addon history refresh failed"
+  if [[ "${unlinked}" -eq 1 ]]; then
+    mapfile -t filters < <(jq -r '[.[].service_id | tostring] | unique | .[]' <<<"${rows_json}")
+  else
+    filters=("${ADDON_SERVICE_ID}")
+  fi
+  for filter_service in "${filters[@]}"; do
+  encoded="$(jq -rn --arg addon "${filter_service}" '{service_id: ($addon | tonumber)} | @uri')" || fail "addon history refresh failed"
   offset=0
   pages=0
   expected=""
@@ -768,7 +789,7 @@ _refresh_addon_history() {
       rm -f "${dest}"
       fail "addon history refresh failed"
     fi
-    if ! jq -e --arg addon "${ADDON_SERVICE_ID}" '
+    if ! jq -e --arg addon "${filter_service}" '
       def money:
         (if type == "number" then tostring elif type == "string" then . else "" end)
         | test("^[0-9]+(\\.[0-9]{1,2})?$");
@@ -820,7 +841,12 @@ _refresh_addon_history() {
   if [[ -z "${expected}" ]] || (( offset != expected )); then
     fail "addon history refresh failed"
   fi
-  merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" --arg addon "${ADDON_SERVICE_ID}" '
+  done
+  merge_addon="${ADDON_SERVICE_ID}"
+  if [[ "${unlinked}" -eq 1 ]]; then
+    merge_addon=""
+  fi
+  merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" --arg addon "${merge_addon}" '
     def cents:
       (if type == "number" then tostring elif type == "string" then . else "" end) as $t
       | if ($t | test("^[0-9]+(\\.[0-9]{1,2})?$")) then
@@ -831,7 +857,7 @@ _refresh_addon_history() {
     ($rows | map(.user_service_id | tostring)) as $ids
     | (reduce $live[] as $row ({}; .[$row.user_service_id | tostring] = $row)) as $by
     | if any($paid[];
-        ((.service_id | tostring) != $addon)
+        (if $addon == "" then false else ((.service_id | tostring) != $addon) end)
         or ((.withdraw_id | type) != "number")
         or ((.user_id | type) != "number")
         or ((.withdraw_date | type) != "string")
@@ -842,7 +868,7 @@ _refresh_addon_history() {
         ((.user_service_id | tostring) as $id | ($ids | index($id)) == null)
         and ($self == "" or (.user_service_id | tostring) != $self)
         and dated
-        and ((.service_id | tostring) == $addon)
+        and ($addon == "" or ((.service_id | tostring) == $addon))
         and ((.total | cents) > 0)
       ) ] as $unknown
     | if ($unknown | length) > 0 then error("unknown") else . end
@@ -862,10 +888,11 @@ _refresh_addon_history() {
 # Prints "use <bytes>" or "preserve". A non-MONTH tariff gets the catalog
 # value and does not read pack history. An ambiguous catalog keeps the panel
 # limit. No live addon still consults purchases of this parent: a paid pack
-# is kept, and only a readable history with no current pack applies the
-# catalog base. That is what lets an ordinary subscription and a previously
-# unlimited Friends Connect promotion receive the base limit. Unreadable
-# history prints preserve, so the limit is not lowered without that proof.
+# is kept, and only a history re-read after the lock with no current pack
+# applies the catalog base. That is what lets an ordinary subscription and a
+# previously unlimited Friends Connect promotion receive the base limit. A
+# refresh that did not run is not proof that a paid pack is absent, so an
+# elevated panel is kept. Unreadable history prints preserve.
 # BEGIN_TESTABLE addon_limit_decision
 _addon_limit_decision() {
   local base="$1"
@@ -898,6 +925,16 @@ _addon_limit_decision() {
   set -e
   if [[ "${refresh_rc}" -ne 0 && "${refresh_rc}" -ne 2 ]]; then
     fail "addon history refresh failed"
+  fi
+  if [[ "${refresh_rc}" -eq 2 && "${ADDON_MATCH_MODE}" == "unlinked" ]]; then
+    # The rendering is from before the shared lock. It does not prove that
+    # the unpaid purchase stayed unpaid. Keep a panel that is already above
+    # the catalog base. Zero and any limit that is not above the base still
+    # become the base, including a Friends Connect promotion.
+    if [[ "${PANEL_TRAFFIC_LIMIT}" =~ ^[1-9][0-9]*$ && "${base}" =~ ^[0-9]+$ ]] && (( PANEL_TRAFFIC_LIMIT > base )); then
+      echo "preserve"
+      return 0
+    fi
   fi
   # toJson returns nothing for an empty list, so a blank value is a successful
   # empty history. JSON null and any other non-JSON value stay unreadable.

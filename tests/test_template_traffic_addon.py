@@ -1336,6 +1336,31 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(_patches(unpaid), [])
         self.assertEqual(unpaid.user["trafficLimitBytes"], BASE)
 
+    def test_confirmed_payment_still_checks_brand_and_category(self) -> None:
+        period = _open_period()
+        wrong_brand = _settings(period)
+        wrong_brand["brand"] = "other"
+        brand = World(period)
+        refused = self._execute(brand, settings=wrong_brand, withdraw=_withdraw(True))
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertEqual(_reason(refused), "bad_settings")
+        self.assertEqual(_patches(brand), [])
+        self.assertEqual(brand.user["trafficLimitBytes"], BASE)
+        wrong_category = _settings(period)
+        wrong_category["category"] = "traffic-other"
+        category = World(period)
+        refused = self._execute(category, settings=wrong_category, withdraw=_withdraw(True))
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertEqual(_reason(refused), "bad_settings")
+        self.assertEqual(category.user["trafficLimitBytes"], BASE)
+        owned = _settings(period)
+        owned["brand"] = "vff"
+        owned["category"] = "traffic-add-vff"
+        accepted = World(period)
+        result = self._execute(accepted, settings=owned, withdraw=_withdraw(True))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(accepted.user["trafficLimitBytes"], TARGET)
+
     def test_parent_not_active_is_rejected(self) -> None:
         period = _open_period()
         world = World(period)

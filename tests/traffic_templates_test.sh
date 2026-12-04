@@ -77,7 +77,13 @@ ADDON_WITHDRAWS_JSON='[]'
 PANEL_TRAFFIC_LIMIT=0
 check "unlinked unlimited promotion uses catalog" "$(run_decision "${BASE}")" "use ${BASE}"
 PANEL_TRAFFIC_LIMIT="${TOTAL}"
-check "unlinked empty history uses catalog" "$(run_decision "${BASE}")" "use ${BASE}"
+check "confirmed empty unlinked history uses catalog" "$(run_decision "${BASE}")" "use ${BASE}"
+REFRESH_RC=2
+check "unconfirmed unlinked history does not lower an elevated limit" "$(run_decision "${BASE}")" "preserve"
+PANEL_TRAFFIC_LIMIT=0
+check "unconfirmed unlinked history still applies the base to unlimited" "$(run_decision "${BASE}")" "use ${BASE}"
+REFRESH_RC=0
+PANEL_TRAFFIC_LIMIT="${TOTAL}"
 ADDON_SERVICES_JSON='null'
 check "unlinked unreadable history keeps panel" "$(run_decision "${BASE}")" "preserve"
 ADDON_MATCH_MODE=none ADDON_HISTORY_MODE=skip
@@ -199,11 +205,12 @@ PY
 assert_lib="$(mktemp)"
 {
   echo 'stop_permanent() { echo "$1"; exit 9; }'
+  sed -n '/^_assert_settings_identity()/,/^}/p' "${addon}"
   sed -n '/^_assert_settings_match_addon_catalog()/,/^}/p' "${addon}"
   sed -n '/^_assert_parent_catalog()/,/^}/p' "${addon}"
 } >"${assert_lib}"
 run_assert() {
-  bash -c 'set -euo pipefail; source "$1"; _assert_settings_match_addon_catalog; _assert_parent_catalog "$2"; echo ok' bash "${assert_lib}" "$1"
+  bash -c 'set -euo pipefail; source "$1"; _assert_settings_identity; _assert_settings_match_addon_catalog; _assert_parent_catalog "$2"; echo ok' bash "${assert_lib}" "$1"
 }
 catalog='{"traffic_addon":{"brand":"vff","parent_category":"vpn-mz-test","parent_service_ids":[3,4,5,6],"bytes":322122547200,"strategy":"MONTH","period":"remnawave_monthly_reset","reset_cron":"20 0 1 * *","reset_timezone":"UTC","max_purchases_per_period":1}}'
 parents='[{"service_id":3,"category":"vpn-mz-test","traffic_limit_bytes":322122547200,"traffic_limit_strategy":"MONTH"}]'
@@ -219,5 +226,78 @@ bad="$(run_assert "${parent_file}" 2>&1)"
 bad_rc=$?
 set -e
 check "substituted settings are refused" "${bad_rc}:${bad}" "9:bad_settings"
-rm -rf "${decision}" "${clock}" "${lockdir}" "${assert_lib}" "${parent_file}"
+SETTINGS_JSON='{"base_limit_bytes":322122547200,"addon_bytes":322122547200,"applied_limit_bytes":644245094400,"expected_amount":"150.00","brand":"other"}'
+set +e
+bad="$(run_assert "${parent_file}" 2>&1)"
+bad_rc=$?
+set -e
+check "paid-shaped settings with another brand are refused" "${bad_rc}:${bad}" "9:bad_settings"
+SETTINGS_JSON='{"base_limit_bytes":322122547200,"addon_bytes":322122547200,"applied_limit_bytes":644245094400,"expected_amount":"150.00","category":"traffic-other"}'
+set +e
+bad="$(run_assert "${parent_file}" 2>&1)"
+bad_rc=$?
+set -e
+check "paid-shaped settings with another category are refused" "${bad_rc}:${bad}" "9:bad_settings"
+SETTINGS_JSON='{"base_limit_bytes":322122547200,"addon_bytes":322122547200,"applied_limit_bytes":644245094400,"expected_amount":"150.00","brand":"vff","category":"traffic-add-vff"}'
+check "matching identity is accepted" "$(run_assert "${parent_file}")" "ok"
+
+race="$(mktemp)"
+{
+  sed -n '/^_now_epoch()/,/^}/p' "${main}"
+  sed -n '/^_shm_civil_epoch()/,/^}/p' "${main}"
+  sed -n '/^_expire_before_period_end()/,/^}/p' "${main}"
+  sed -n '/^_pack_applies_now()/,/^}/p' "${main}"
+  sed -n '/^_panel_max_time()/,/^}/p' "${main}"
+  sed -n '/^_history_page_limit()/,/^}/p' "${main}"
+  sed -n '/^_refresh_addon_history()/,/^}/p' "${main}"
+  extract "${main}" "# BEGIN_TESTABLE addon_limit_decision" "# END_TESTABLE addon_limit_decision"
+  cat <<'EOF'
+fail() { echo "fail:$*"; exit 7; }
+_effective_traffic_limit_strategy() { printf '%s\n' "${STRATEGY}"; }
+EOF
+} >"${race}"
+curl_bin="$(mktemp -d)"
+cat >"${curl_bin}/curl" <<'EOF'
+#!/bin/bash
+dest=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) dest="$2"; shift 2 ;;
+    --max-time|-w|-H) shift 2 ;;
+    -skS|-sS|-s|-k) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[[ -n "${dest}" && -n "${url}" ]] || exit 1
+if [[ "${url}" == *"/shm/v1/user/service?"* ]]; then
+  printf '%s' '{"data":[{"user_service_id":900,"service_id":17,"status":"ACTIVE","expire":"2026-12-01 03:20:00"}],"items":1}' >"${dest}"
+elif [[ "${url}" == *"/shm/v1/user/withdraw?"* ]]; then
+  printf '%s' '{"data":[{"user_service_id":900,"service_id":17,"withdraw_id":1,"user_id":763,"withdraw_date":"2026-11-02 12:00:00","total":"150.00"}],"items":1}' >"${dest}"
+else
+  exit 1
+fi
+printf '200'
+EOF
+chmod 700 "${curl_bin}/curl"
+printf '2026-11-15T12:00:00Z\n' >"${clock}"
+export TRAFFIC_ADDON_CLOCK_FILE="${clock}" PANEL_RESET_AT="" STRATEGY=MONTH
+export ADDON_MATCH_MODE=unlinked ADDON_HISTORY_MODE=read ADDON_SERVICE_ID="" ADDON_CATALOG_BYTES=""
+export PARENT_US_ID=18432 PARENT_USER_ID=763 SESSION_ID=test-session API_URL=http://shm.test
+export PATH="${curl_bin}:${PATH}"
+ADDON_SERVICES_JSON="$(jq -nc --argjson base "${BASE}" --argjson addon "${PACK}" --argjson applied "${TOTAL}" '[{
+  user_service_id:900, service_id:17, status:"NOT PAID", expire:"",
+  settings:{parent_user_service_id:18432, period:"2026-11", period_starts_at:"2026-11-01T00:20:00Z", period_ends_at:"2026-12-01T00:20:00Z",
+    base_limit_bytes:$base, addon_bytes:$addon, applied_limit_bytes:$applied, expected_amount:"150.00", purchase_id:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]')"
+ADDON_WITHDRAWS_JSON='[]'
+PANEL_TRAFFIC_LIMIT="${TOTAL}"
+check "prolongate keeps 600 GiB after the unpaid render is paid under the lock" "$(bash -c 'set -euo pipefail; source "$1"; _addon_limit_decision "$2"' bash "${race}" "${BASE}")" "use ${TOTAL}"
+ADDON_SERVICES_JSON='[]'
+ADDON_WITHDRAWS_JSON='[]'
+PANEL_TRAFFIC_LIMIT="${TOTAL}"
+check "unlinked empty render does not lower 600 GiB" "$(bash -c 'set -euo pipefail; source "$1"; _addon_limit_decision "$2"' bash "${race}" "${BASE}")" "preserve"
+PANEL_TRAFFIC_LIMIT=0
+check "unlinked empty render still moves unlimited to the catalog base" "$(bash -c 'set -euo pipefail; source "$1"; _addon_limit_decision "$2"' bash "${race}" "${BASE}")" "use ${BASE}"
+
+rm -rf "${decision}" "${clock}" "${lockdir}" "${assert_lib}" "${parent_file}" "${race}" "${curl_bin}"
 echo "template checks passed"

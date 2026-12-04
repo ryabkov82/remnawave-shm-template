@@ -288,11 +288,22 @@ _require_parent() {
   _assert_parent_catalog "${dest}"
 }
 
-# Settings are not a source of the pack volume or the parent base. Both must
-# equal the service catalog rendered above. A mismatch leaves the panel as it
-# is. Optional brand and category, when the purchase sent them, must match.
+# Brand and category identify the purchase. They are not its price or volume.
+# When settings contain either field, it must match the catalog of this event
+# whether or not the payment is already confirmed. A missing field stays
+# valid: the order client does not send them.
+_assert_settings_identity() {
+  jq -e -n --argjson settings "${SETTINGS_JSON}" --argjson catalog "${CATALOG_JSON}" --arg category "${ADDON_CATEGORY}" '
+    ($catalog.traffic_addon) as $addon
+    | (($settings.brand // null) == null or $settings.brand == $addon.brand)
+    and (($settings.category // null) == null or $settings.category == $category)
+  ' >/dev/null || stop_permanent "bad_settings"
+}
+
+# Price and volume are checked only while the purchase is still unpaid.
+# A confirmed payment keeps the numbers stored on the user service.
 _assert_settings_match_addon_catalog() {
-  jq -e -n --argjson settings "${SETTINGS_JSON}" --argjson catalog "${CATALOG_JSON}" --arg cost "${CATALOG_COST}" --arg category "${ADDON_CATEGORY}" '
+  jq -e -n --argjson settings "${SETTINGS_JSON}" --argjson catalog "${CATALOG_JSON}" --arg cost "${CATALOG_COST}" '
     def cents:
       (if type == "number" then tostring elif type == "string" then . else "" end) as $t
       | if ($t | test("^[0-9]+(\\.[0-9]{1,2})?$")) then
@@ -303,8 +314,6 @@ _assert_settings_match_addon_catalog() {
     | ($settings.addon_bytes == $addon.bytes)
     and (($settings.expected_amount | cents) == ($cost | cents))
     and (($settings.expected_amount | cents) > 0)
-    and (($settings.brand // null) == null or $settings.brand == $addon.brand)
-    and (($settings.category // null) == null or $settings.category == $category)
   ' >/dev/null || stop_permanent "bad_settings"
 }
 
@@ -1034,11 +1043,13 @@ paid="$(jq -r --argjson settings "${SETTINGS_JSON}" --arg us "${ADDON_US_ID}" --
     or ((.total | cents) != ($settings.expected_amount | cents)) then "mismatch"
   else "ok" end
 ' <<<"${WITHDRAW_JSON}")" || stop_temporary "withdraw_unreadable"
+_assert_settings_identity
 case "${paid}" in
   ok) ;;
   unpaid)
     # A new purchase must match the catalog price and volume. An already
-    # paid pack keeps the terms stored on its user service.
+    # paid pack keeps the terms stored on its user service. Identity above
+    # still applies to both.
     _assert_settings_match_addon_catalog
     stop_temporary "payment_not_confirmed"
     ;;

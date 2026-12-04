@@ -72,6 +72,11 @@ _http_delete() {
 
 _refresh_addon_history() {
   echo "SHM refresh" >> "${CALL_LOG}"
+  if [[ "${ADDON_MATCH_MODE}" == "unlinked" ]]; then
+    local rows="${ADDON_SERVICES_JSON#__SHM_JSON__}"
+    [[ -z "${rows//[[:space:]]/}" ]] && return 2
+    jq -e 'type == "array" and length > 0 and all(.[]; type == "object" and ((.service_id | tostring) | test("^[1-9][0-9]*$")))' <<<"${rows}" >/dev/null 2>&1 || return 2
+  fi
   return 0
 }
 """
@@ -404,6 +409,7 @@ class ParentAddonTests(unittest.TestCase):
             category="vpn-mz-fc",
             service_id="8",
             limit="111",
+            panel_limit=0,
         )
         self.assertEqual(friends["code"], 0, friends["stderr"])
         self.assertEqual(friends["patch"]["trafficLimitBytes"], 111)
@@ -412,6 +418,7 @@ class ParentAddonTests(unittest.TestCase):
             category="vpn-mz-test",
             service_id="14",
             limit="222",
+            panel_limit=0,
         )
         self.assertEqual(premium["code"], 0, premium["stderr"])
         self.assertEqual(premium["patch"]["trafficLimitBytes"], 222)
@@ -451,7 +458,10 @@ class ParentAddonTests(unittest.TestCase):
             self.assertEqual(kept["patch"]["trafficLimitBytes"], TARGET, service_id)
         empty = _run("PROLONGATE", category="vpn-gamma", service_id="31", panel_limit=TARGET)
         self.assertEqual(empty["code"], 0, empty["stderr"])
-        self.assertEqual(empty["patch"]["trafficLimitBytes"], BASE)
+        self.assertEqual(empty["patch"]["trafficLimitBytes"], TARGET)
+        ordinary = _run("PROLONGATE", category="vpn-gamma", service_id="31", panel_limit=BASE)
+        self.assertEqual(ordinary["code"], 0, ordinary["stderr"])
+        self.assertEqual(ordinary["patch"]["trafficLimitBytes"], BASE)
         unread = _run(
             "PROLONGATE",
             category="vpn-gamma",
