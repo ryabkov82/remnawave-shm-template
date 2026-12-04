@@ -423,10 +423,10 @@ def _render(
 ) -> str:
     values = {
         "{{ toJson(event_name) }}": json.dumps(fields.get("event", "CREATE"), ensure_ascii=False),
-        "{{ toJson(user.services.items(where = { service_id = 17, status = 'ANY' }).pluck('pairs')) }}": json.dumps(
+        "{{ toJson(user.services.items(where = { service_id = us.service_id, status = 'ANY' }).pluck('pairs')) }}": json.dumps(
             [] if services is _UNSET else services, ensure_ascii=False
         ),
-        "{{ toJson(user.wd.items(where = { service_id = 17 }).pluck('pairs')) }}": json.dumps(
+        "{{ toJson(user.wd.items(where = { service_id = us.service_id }).pluck('pairs')) }}": json.dumps(
             [] if withdraws is _UNSET else withdraws, ensure_ascii=False
         ),
         "{{ toJson(user.gen_session.id) }}": json.dumps("session-test", ensure_ascii=False),
@@ -447,6 +447,25 @@ def _render(
     text = TEMPLATE.read_text()
     text = text.replace("# {{ IF event_name == 'REMOVE' }}", "")
     text = text.replace("# {{ END }}", "")
+    parents = []
+    if isinstance(catalog, dict):
+        addon = catalog.get("traffic_addon") or {}
+        category = addon.get("parent_category") or "vpn-mz-test"
+        for service_id in addon.get("parent_service_ids") or []:
+            parents.append({
+                "service_id": service_id,
+                "category": category,
+                "traffic_limit_bytes": BASE,
+                "traffic_limit_strategy": "MONTH",
+            })
+    text, replaced = re.subn(
+        r"\{\{ SET parent_catalog = \[\];.*toJson\(parent_catalog\) \}\}",
+        json.dumps(parents, ensure_ascii=False),
+        text,
+        count=1,
+    )
+    if replaced != 1:
+        raise AssertionError("parent catalog expression is missing")
     for key in sorted(values, key=len, reverse=True):
         text = text.replace(key, values[key])
     leftover = text.find("{{")
@@ -903,12 +922,36 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         self.assert_clean(world, result)
 
-    def test_19_later_catalog_change_does_not_change_paid_volume(self) -> None:
+    def test_third_brand_grants_its_own_service(self) -> None:
+        period = _open_period()
+        world = World(period)
+        world.parent = _parent(31, "vpn-gamma")
+        catalog = _catalog()
+        catalog["traffic_addon"] = {
+            **catalog["traffic_addon"],
+            "brand": "gamma",
+            "parent_category": "vpn-gamma",
+            "parent_service_ids": [31, 32],
+        }
+        result = self._execute(
+            world,
+            catalog=catalog,
+            withdraw=_withdraw(True, service_id=21),
+            service_id="21",
+            category="traffic-gamma",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
+        self.assert_clean(world, result)
+
+    def test_19_later_catalog_change_does_not_rewrite_the_panel(self) -> None:
         period = _open_period()
         world = World(period)
         result = self._execute(world, catalog=_catalog(bytes_value=1))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(_patches(world)[0]["body"]["trafficLimitBytes"], TARGET)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(_reason(result), "bad_settings")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
         self.assert_clean(world, result)
 
     def test_21_repeat_after_period_end_does_not_grant(self) -> None:
@@ -927,8 +970,8 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
             ({"settings": {}}, "bad_purchase_id"),
             ({"settings": {"purchase_id": "zz", "parent_user_service_id": PARENT, "period": period}}, "bad_purchase_id"),
             ({"settings": {"purchase_id": PURCHASE, "period": period}}, "bad_parent_id"),
-            ({"service_id": "18"}, "unexpected_service"),
-            ({"category": "vpn-mz-test"}, "unexpected_category"),
+            ({"service_id": "0"}, "unexpected_service"),
+            ({"category": "NOT A CATEGORY"}, "unexpected_category"),
             ({"event": "PROLONGATE"}, "unexpected_event"),
         ]
         for fields, reason in cases:
@@ -1222,7 +1265,7 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(_patches(world), [])
         self.assert_clean(world, result)
 
-    def test_expected_amount_comes_from_settings_not_a_constant(self) -> None:
+    def test_expected_amount_comes_from_the_catalog_not_a_constant(self) -> None:
         period = _open_period()
         world = World(period)
         settings = _settings(period)
@@ -1231,12 +1274,23 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
             world,
             settings=settings,
             withdraw=_withdraw(True, total=200.50),
-            cost="999.00",
+            cost="200.50",
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         self.assertNotIn("150", result.stdout + result.stderr)
         self.assert_clean(world, result)
+        mismatch = World(period)
+        refused = self._execute(
+            mismatch,
+            settings=settings,
+            withdraw=_withdraw(True, total=200.50),
+            cost="150.00",
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(_reason(refused), "bad_settings")
+        self.assertEqual(_patches(mismatch), [])
+        self.assertEqual(mismatch.user["trafficLimitBytes"], BASE)
 
     def test_parent_not_active_is_rejected(self) -> None:
         period = _open_period()
@@ -1537,16 +1591,17 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(_reason(result), "panel_unavailable")
         self.assertEqual(_patches(world), [])
 
-    def test_remove_ignores_disabled_catalog(self) -> None:
+    def test_missing_catalog_blocks_create_and_remove(self) -> None:
         period = "2026-11"
         _, end = _period_bounds(period)
         world = World(period)
         world.user["trafficLimitBytes"] = TARGET
         world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
         result = self._remove(world, _stamp_epoch(end) + 60, catalog=_NULL)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(_reason(result), "restored")
-        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(_reason(result), "unsupported_catalog")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         create = World(period)
         refused = self._execute(create, catalog=_NULL)
         self.assertEqual(refused.returncode, 1)

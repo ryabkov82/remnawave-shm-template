@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Remnawave ↔ SHM template (v1.7)
+# Remnawave ↔ SHM template (v1.8)
 # Internal Squad на CREATE (один GET /api/internal-squads, без кеша):
 # 1) us.service.settings.remnawave.internal_squad_name          — fixed
 # 2) us.service.settings.remnawave.internal_squad_pool_names    — least info.membersCount
@@ -28,19 +28,23 @@
 # any other status, and HTTP 200 without a numeric response.id stay fatal.
 # ACTIVATE / BLOCK / PROLONGATE keep the strict _user_id_by_username lookup.
 #
-# ACTIVATE and PROLONGATE of a VFF Standard subscription (services 3–6,
-# category vpn-mz-test, strategy MONTH) keep a paid service-17 pack for the
-# current Remnawave month. SHM renders items(where=...).pluck('pairs') only
-# inside that IF, immediately before SSH, so other events and categories
-# do not query pack history and the SSH host does not receive an SHM token.
-# The current service-17 catalog does not cancel a pack already stored in
-# user_services.settings. An addon whose expire is strictly before its
-# period_ends_at was removed by an administrator. Once its panel limit is
-# already the saved base, these events do not raise it again. While that
-# removal is still deferred and the panel limit is the saved total, they
+# ACTIVATE and PROLONGATE of a MONTH subscription keep a paid extra-traffic
+# pack for the current Remnawave month when the SHM catalog contains exactly
+# one well-formed addon service whose parent_service_ids lists this service.
+# The match is computed from the service catalog before SSH. Zero matches
+# keep the catalog limit. More than one match, or a match that names this
+# service but breaks the protocol, keeps the panel limit. Pack history is
+# queried only for that single addon service id. A stored base or volume
+# that disagrees with the parent catalog or the addon catalog is not applied
+# and is not used to lower the panel. An addon whose expire is strictly
+# before its period_ends_at was removed by an administrator. Once its panel
+# limit is already the saved base, these events do not raise it again. While
+# that removal is still deferred and the panel limit is the saved total, they
 # leave the total in place. A missing or unreadable expire is not an early
-# removal. CREATE, BLOCK, REMOVE, UPDATE, Friends Connect and Premium keep
-# the catalog limit. Traffic reset is unchanged.
+# removal. CREATE, BLOCK, REMOVE and UPDATE keep the catalog limit. The
+# addon user_service expire is not moved with the subscription. Traffic
+# reset is unchanged. Non-MONTH tariffs, including NO_RESET, do not read
+# pack history.
 # ACTIVATE, PROLONGATE and a new-user CREATE share
 # /run/lock/vff-traffic-<us.id>.lock with remnawave_traffic_addon, whose key
 # is parent_user_service_id. The lock is taken before the panel read and the
@@ -145,7 +149,8 @@ PARENT_CATEGORY="{{ us.service.category }}"
 PARENT_SERVICE_ID="{{ us.service_id }}"
 PARENT_US_ID="{{ us.id }}"
 PARENT_USER_ID="{{ us.user_id }}"
-# Pack history is queried only for ACTIVATE/PROLONGATE of VFF Standard MONTH.
+# Pack history is queried only for ACTIVATE/PROLONGATE of one MONTH parent
+# that has exactly one well-formed addon in the service catalog.
 # items() unpacks the Template Toolkit hash. status=ANY keeps REMOVED rows.
 # No limit is passed. pluck('pairs') returns plain rows for toJson.
 # Spool parses this template inside SSH send, immediately before the command
@@ -153,25 +158,87 @@ PARENT_USER_ID="{{ us.user_id }}"
 ADDON_HISTORY_MODE="skip"
 ADDON_SERVICES_JSON="null"
 ADDON_WITHDRAWS_JSON="null"
+ADDON_MATCH_MODE="none"
+ADDON_SERVICE_ID=""
+ADDON_CATALOG_BYTES=""
+# BEGIN_TESTABLE addon_match
 # {{ IF event_name == 'ACTIVATE' OR event_name == 'PROLONGATE' }}
-# {{ IF us.service.category == 'vpn-mz-test' }}
 # {{ IF us.service.settings.remnawave.traffic_limit_strategy.upper == 'MONTH' }}
-# {{ IF us.service_id == 3 OR us.service_id == 4 OR us.service_id == 5 OR us.service_id == 6 }}
+# {{ SET addon_well = 0 }}
+# {{ SET addon_bad = 0 }}
+# {{ SET addon_id = 0 }}
+# {{ SET addon_bytes = 0 }}
+# {{ FOREACH svc IN services.items }}
+# {{ SET listed = 0 }}
+# {{ IF svc.settings.traffic_addon AND ! svc.deleted }}
+# {{ FOREACH pid IN svc.settings.traffic_addon.parent_service_ids }}
+# {{ IF pid == us.service_id }}
+# {{ SET listed = 1 }}
+# {{ END }}
+# {{ END }}
+# {{ END }}
+# {{ IF listed }}
+# {{ SET well = 1 }}
+# {{ IF svc.service_id < 1 OR svc.service_id == us.service_id }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.category }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.brand }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.parent_category == us.service.category }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.bytes > 0 }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.strategy.upper == 'MONTH' }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.period == 'remnawave_monthly_reset' }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.reset_cron == '20 0 1 * *' }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.reset_timezone == 'UTC' }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ UNLESS svc.settings.traffic_addon.max_purchases_per_period == 1 }}
+# {{ SET well = 0 }}
+# {{ END }}
+# {{ IF well }}
+# {{ SET addon_well = addon_well + 1 }}
+# {{ SET addon_id = svc.service_id }}
+# {{ SET addon_bytes = svc.settings.traffic_addon.bytes }}
+# {{ ELSE }}
+# {{ SET addon_bad = addon_bad + 1 }}
+# {{ END }}
+# {{ END }}
+# {{ END }}
+# {{ IF addon_bad > 0 OR addon_well > 1 }}
+ADDON_MATCH_MODE="ambiguous"
+# {{ ELSIF addon_well == 1 }}
+ADDON_MATCH_MODE="one"
+ADDON_SERVICE_ID="{{ addon_id }}"
+ADDON_CATALOG_BYTES="{{ addon_bytes }}"
 ADDON_HISTORY_MODE="read"
 ADDON_SERVICES_JSON="$(cat <<'__SHM_ADDON_SERVICES_JSON__'
-__SHM_JSON__{{ toJson(user.services.items(where = { service_id = 17, status = 'ANY' }).pluck('pairs')) }}
+__SHM_JSON__{{ toJson(user.services.items(where = { service_id = addon_id, status = 'ANY' }).pluck('pairs')) }}
 __SHM_ADDON_SERVICES_JSON__
 )"
 ADDON_SERVICES_JSON="${ADDON_SERVICES_JSON#__SHM_JSON__}"
 ADDON_WITHDRAWS_JSON="$(cat <<'__SHM_ADDON_WITHDRAWS_JSON__'
-__SHM_JSON__{{ toJson(user.wd.items(where = { service_id = 17 }).pluck('pairs')) }}
+__SHM_JSON__{{ toJson(user.wd.items(where = { service_id = addon_id }).pluck('pairs')) }}
 __SHM_ADDON_WITHDRAWS_JSON__
 )"
 ADDON_WITHDRAWS_JSON="${ADDON_WITHDRAWS_JSON#__SHM_JSON__}"
 # {{ END }}
 # {{ END }}
 # {{ END }}
-# {{ END }}
+# END_TESTABLE addon_match
 
 # ---- server.settings.remnawave optional ----
 REMNAWAVE_SHM_TZ="{{ server.settings.remnawave.shm_tz }}"
@@ -595,8 +662,8 @@ _pack_applies_now() {
 # the user API. Settings stay from the rendering: the user API does not
 # return them. One user_service_id is one purchase. An unknown paid pack, a
 # missing row, or a response we cannot read is a temporary failure. The
-# stale snapshot is not used as a fallback. Friends Connect, Premium and
-# other categories never reach this function.
+# stale snapshot is not used as a fallback. Non-MONTH tariffs and parents
+# with no single matching addon never reach the history query.
 _history_page_limit() {
   local limit="${SHM_LIST_LIMIT:-100}"
   [[ "${limit}" =~ ^[1-9][0-9]*$ ]] || fail "bad_history_limit"
@@ -608,6 +675,7 @@ _refresh_addon_history() {
   local rows_json kind id dest code encoded page items count offset pages limit
   local expected page_items
   local live='[]' paid='[]' merged
+  [[ "${ADDON_SERVICE_ID}" =~ ^[1-9][0-9]*$ ]] || return 2
   rows_json="${ADDON_SERVICES_JSON#__SHM_JSON__}"
   if [[ -z "${rows_json//[[:space:]]/}" ]]; then
     rows_json='[]'
@@ -646,10 +714,10 @@ _refresh_addon_history() {
       rm -f "${dest}"
       fail "addon history refresh failed"
     fi
-    if ! jq -e --arg id "${id}" '
+    if ! jq -e --arg id "${id}" --arg addon "${ADDON_SERVICE_ID}" '
       (.data | type) == "array" and (.data | length) == 1
       and (.data[0].user_service_id | tostring) == $id
-      and ((.data[0].service_id | tostring) == "17")
+      and ((.data[0].service_id | tostring) == $addon)
       and ((.data[0].status) as $status
         | ["INIT","NOT PAID","PROGRESS","ACTIVE","BLOCK","REMOVED","ERROR"] | index($status) != null)
       and (.data[0] | has("expire"))
@@ -665,7 +733,7 @@ _refresh_addon_history() {
     rm -f "${dest}"
   done < <(jq -r '.[].user_service_id' <<<"${rows_json}")
 
-  encoded="$(jq -rn '{service_id: 17} | @uri')" || fail "addon history refresh failed"
+  encoded="$(jq -rn --arg addon "${ADDON_SERVICE_ID}" '{service_id: ($addon | tonumber)} | @uri')" || fail "addon history refresh failed"
   offset=0
   pages=0
   expected=""
@@ -679,7 +747,7 @@ _refresh_addon_history() {
       rm -f "${dest}"
       fail "addon history refresh failed"
     fi
-    if ! jq -e '
+    if ! jq -e --arg addon "${ADDON_SERVICE_ID}" '
       def money:
         (if type == "number" then tostring elif type == "string" then . else "" end)
         | test("^[0-9]+(\\.[0-9]{1,2})?$");
@@ -688,7 +756,7 @@ _refresh_addon_history() {
       and all(.data[];
         type == "object"
         and ((.user_service_id | tostring) | test("^[1-9][0-9]*$"))
-        and ((.service_id | tostring) == "17")
+        and ((.service_id | tostring) == $addon)
         and (.withdraw_id | type) == "number" and (.withdraw_id | floor) == .withdraw_id and .withdraw_id > 0
         and (.user_id | type) == "number" and (.user_id | floor) == .user_id and .user_id > 0
         and (.withdraw_date | type) == "string" and (.withdraw_date | length) > 0
@@ -731,7 +799,7 @@ _refresh_addon_history() {
   if [[ -z "${expected}" ]] || (( offset != expected )); then
     fail "addon history refresh failed"
   fi
-  merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" '
+  merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" --arg addon "${ADDON_SERVICE_ID}" '
     def cents:
       (if type == "number" then tostring elif type == "string" then . else "" end) as $t
       | if ($t | test("^[0-9]+(\\.[0-9]{1,2})?$")) then
@@ -742,7 +810,7 @@ _refresh_addon_history() {
     ($rows | map(.user_service_id | tostring)) as $ids
     | (reduce $live[] as $row ({}; .[$row.user_service_id | tostring] = $row)) as $by
     | if any($paid[];
-        ((.service_id | tostring) != "17")
+        ((.service_id | tostring) != $addon)
         or ((.withdraw_id | type) != "number")
         or ((.user_id | type) != "number")
         or ((.withdraw_date | type) != "string")
@@ -753,7 +821,7 @@ _refresh_addon_history() {
         ((.user_service_id | tostring) as $id | ($ids | index($id)) == null)
         and ($self == "" or (.user_service_id | tostring) != $self)
         and dated
-        and ((.service_id | tostring) == "17")
+        and ((.service_id | tostring) == $addon)
         and ((.total | cents) > 0)
       ) ] as $unknown
     | if ($unknown | length) > 0 then error("unknown") else . end
@@ -770,32 +838,31 @@ _refresh_addon_history() {
   ADDON_WITHDRAWS_JSON="$(jq -c '.withdraws' <<<"${merged}")" || fail "addon history refresh failed"
 }
 
-# Prints "use <bytes>" or "preserve". Friends Connect, Premium and every
-# non-MONTH tariff get the catalog value and do not read pack history.
-# A paid current pack uses the limit stored on that instance. The live
-# service-17 catalog is not consulted. One applicable pack is written only
-# when the panel limit is still the saved base or the saved total. Any other
-# numeric panel limit, including 0, is left in place. Unreadable history
-# prints preserve.
+# Prints "use <bytes>" or "preserve". A non-MONTH tariff gets the catalog
+# value and does not read pack history. No matching addon does the same.
+# An ambiguous or contradictory catalog match keeps the panel limit.
+# A paid current pack is written only when its stored base equals this
+# service's catalog base, its stored volume equals the addon catalog, and
+# the panel limit is still that base or the saved total. Any other numeric
+# panel limit, including 0, is left in place. Unreadable history prints
+# preserve.
+# BEGIN_TESTABLE addon_limit_decision
 _addon_limit_decision() {
   local base="$1"
-  if [[ "${PARENT_CATEGORY}" != "vpn-mz-test" ]]; then
-    echo "use ${base}"
-    return 0
-  fi
   if [[ "$(_effective_traffic_limit_strategy)" != "MONTH" ]]; then
     echo "use ${base}"
     return 0
   fi
-  case "${PARENT_SERVICE_ID}" in
-    3|4|5|6) ;;
-    *)
-      echo "use ${base}"
-      return 0
-      ;;
-  esac
-  if [[ "${ADDON_HISTORY_MODE}" != "read" ]]; then
+  if [[ "${ADDON_MATCH_MODE}" == "ambiguous" ]]; then
+    echo "preserve"
+    return 0
+  fi
+  if [[ "${ADDON_MATCH_MODE}" != "one" ]]; then
     echo "use ${base}"
+    return 0
+  fi
+  if [[ "${ADDON_HISTORY_MODE}" != "read" || ! "${ADDON_SERVICE_ID}" =~ ^[1-9][0-9]*$ || ! "${ADDON_CATALOG_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "preserve"
     return 0
   fi
   local refresh_rc=0
@@ -817,7 +884,7 @@ _addon_limit_decision() {
     withdraws_json="[]"
   fi
   local classified
-  if ! classified="$(jq -n -er --arg parent "${PARENT_US_ID}" --arg user "${PARENT_USER_ID}" --argjson rows "${rows_json}" --argjson withdraws "${withdraws_json}" '
+  if ! classified="$(jq -n -er --arg parent "${PARENT_US_ID}" --arg user "${PARENT_USER_ID}" --arg addon "${ADDON_SERVICE_ID}" --argjson rows "${rows_json}" --argjson withdraws "${withdraws_json}" '
     def as_rows:
       if type == "array" then .
       elif type == "object" and .user_service_id != null then [.]
@@ -855,7 +922,7 @@ _addon_limit_decision() {
     ($rows | as_rows) as $services
     | ($withdraws | as_withdraws) as $paid
     | reduce $services[] as $row ({items:[]};
-          if ($row | type) != "object" or ($row.service_id | tostring) != "17" then error("row")
+          if ($row | type) != "object" or ($row.service_id | tostring) != $addon then error("row")
           elif ($row.settings | type) != "object" then error("settings")
           elif ($row.settings.parent_user_service_id | tostring) != $parent then .
           elif ($row.settings | settings_ok | not) then error("settings")
@@ -867,12 +934,12 @@ _addon_limit_decision() {
                   (.withdraw_date | type) == "string" and (.withdraw_date | length) > 0
                   and (.withdraw_id | type) == "number" and .withdraw_id > 0
                   and (.user_id | tostring) == $user
-                  and (.service_id | tostring) == "17"
+                  and (.service_id | tostring) == $addon
                   and (.total | cents) == ($row.settings.expected_amount | cents)
                 ) ] | length ) as $matches
               | ( [ $mine[] | select((.withdraw_date | type) == "string" and (.withdraw_date | length) > 0) ] | length ) as $dated
               | if $matches > 0 and (( $row.status | ascii_upcase ) == "ACTIVE" or ($row.status | ascii_upcase) == "REMOVED" or ($row.status | ascii_upcase) == "PROGRESS") then
-                  .items += [{kind:"grant", applied: ($row.settings.applied_limit_bytes | tostring), base: ($row.settings.base_limit_bytes | tostring), start:$row.settings.period_starts_at, end:$row.settings.period_ends_at, expire:(if ($row.expire | type) == "string" then $row.expire else "" end)}]
+                  .items += [{kind:"grant", applied: ($row.settings.applied_limit_bytes | tostring), base: ($row.settings.base_limit_bytes | tostring), addon: ($row.settings.addon_bytes | tostring), start:$row.settings.period_starts_at, end:$row.settings.period_ends_at, expire:(if ($row.expire | type) == "string" then $row.expire else "" end)}]
                 elif $dated > 0 then
                   .items += [{kind:"bad", start:$row.settings.period_starts_at, end:$row.settings.period_ends_at}]
                 else . end
@@ -912,7 +979,7 @@ _addon_limit_decision() {
     if [[ "${kind}" == "bad" ]]; then
       bad=1
     elif [[ "${kind}" == "grant" ]]; then
-      item="$(jq -r '.applied + ":" + .base' <<<"${line}")" || { echo "preserve"; return 0; }
+      item="$(jq -r '.applied + ":" + .base + ":" + .addon' <<<"${line}")" || { echo "preserve"; return 0; }
       raw_expire="$(jq -r '.expire // ""' <<<"${line}")" || { echo "preserve"; return 0; }
       if _expire_before_period_end "${raw_expire}" "${end}"; then
         early+=("${item}")
@@ -932,10 +999,16 @@ _addon_limit_decision() {
     echo "use ${base}"
     return 0
   fi
-  local applied settings_base
+  local applied settings_base addon_bytes rest
   if [[ "${#early[@]}" -eq 1 ]]; then
     applied="${early[0]%%:*}"
-    settings_base="${early[0]#*:}"
+    rest="${early[0]#*:}"
+    settings_base="${rest%%:*}"
+    addon_bytes="${rest#*:}"
+    if [[ "${settings_base}" != "${base}" || "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
+      echo "preserve"
+      return 0
+    fi
     if [[ ! "${PANEL_TRAFFIC_LIMIT}" =~ ^[0-9]+$ ]]; then
       fail "panel traffic limit is unreadable; refusing to replace it"
     fi
@@ -953,7 +1026,13 @@ _addon_limit_decision() {
     return 0
   fi
   applied="${grants[0]%%:*}"
-  settings_base="${grants[0]#*:}"
+  rest="${grants[0]#*:}"
+  settings_base="${rest%%:*}"
+  addon_bytes="${rest#*:}"
+  if [[ "${settings_base}" != "${base}" || "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
+    echo "preserve"
+    return 0
+  fi
   if [[ ! "${PANEL_TRAFFIC_LIMIT}" =~ ^[0-9]+$ ]]; then
     fail "panel traffic limit is unreadable; refusing to replace it"
   fi
@@ -963,6 +1042,7 @@ _addon_limit_decision() {
   fi
   echo "preserve"
 }
+# END_TESTABLE addon_limit_decision
 
 _prepare_update_limit() {
   local base decision

@@ -14,6 +14,8 @@ original text, and they require that user text is not executed.
 
 from __future__ import annotations
 
+from tests.template_match import substitute_match
+
 import json
 import os
 import re
@@ -53,6 +55,7 @@ def _render(
     expire: str = "2026-12-31 23:59:59",
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
+    text = substitute_match(text)
     replacements = {
         "{{ event_name }}": "NOOP",
         "{{ user.gen_session.id }}": "test-session",
@@ -74,13 +77,6 @@ def _render(
         "{{ us.service.category }}": "",
         "{{ us.service_id }}": "",
         "{{ us.user_id }}": "",
-        "# {{ IF event_name == 'ACTIVATE' OR event_name == 'PROLONGATE' }}": "",
-        "# {{ IF us.service.category == 'vpn-mz-test' }}": "",
-        "# {{ IF us.service.settings.remnawave.traffic_limit_strategy.upper == 'MONTH' }}": "",
-        "# {{ IF us.service_id == 3 OR us.service_id == 4 OR us.service_id == 5 OR us.service_id == 6 }}": "",
-        "# {{ END }}": "",
-        "{{ toJson(user.services.items(where = { service_id = 17, status = 'ANY' }).pluck('pairs')) }}": "[]",
-        "{{ toJson(user.wd.items(where = { service_id = 17 }).pluck('pairs')) }}": "[]",
     }
     # SHM replaces {{ toJson(user.*) }} with a JSON string. The unfixed template
     # still interpolates the raw {{ user.* }} value into shell source.

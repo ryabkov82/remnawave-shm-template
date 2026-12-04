@@ -17,6 +17,8 @@ validated. Selection runs only on CREATE, from a single internal-squads snapshot
 
 from __future__ import annotations
 
+from tests.template_match import substitute_match
+
 import json
 import os
 import re
@@ -241,6 +243,7 @@ def _render(
     traffic_limit_strategy: str = "",
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
+    text = substitute_match(text)
     replacements = {
         "{{ event_name }}": event,
         "{{ user.gen_session.id }}": "test-session",
@@ -262,13 +265,6 @@ def _render(
         "{{ us.service.category }}": "",
         "{{ us.service_id }}": "",
         "{{ us.user_id }}": "",
-        "# {{ IF event_name == 'ACTIVATE' OR event_name == 'PROLONGATE' }}": "",
-        "# {{ IF us.service.category == 'vpn-mz-test' }}": "",
-        "# {{ IF us.service.settings.remnawave.traffic_limit_strategy.upper == 'MONTH' }}": "",
-        "# {{ IF us.service_id == 3 OR us.service_id == 4 OR us.service_id == 5 OR us.service_id == 6 }}": "",
-        "# {{ END }}": "",
-        "{{ toJson(user.services.items(where = { service_id = 17, status = 'ANY' }).pluck('pairs')) }}": "[]",
-        "{{ toJson(user.wd.items(where = { service_id = 17 }).pluck('pairs')) }}": "[]",
         "{{ toJson(user.login) }}": json.dumps("alice"),
         "{{ toJson(user.full_name) }}": json.dumps("Alice Example"),
         "{{ toJson(user.settings.telegram.login) }}": json.dumps("alice_tg"),

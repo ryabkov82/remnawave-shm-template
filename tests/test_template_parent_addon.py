@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from tests.template_match import substitute_match
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "templates" / "shm-remnawave.template.sh"
@@ -172,8 +174,20 @@ def _render(
     inject_mocks: bool = True,
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
-    # The live service-17 catalog is not part of this template.
+    # The live service catalog is resolved by Template Toolkit. This fixture
+    # reproduces that result for the historical VFF parents. An explicit
+    # catalog argument does not override a stored pack: the decision compares
+    # the stored numbers with the bytes selected above.
     del catalog
+    text = substitute_match(
+        text,
+        event=event,
+        category=category,
+        service_id=service_id,
+        strategy=strategy,
+        rows_json=rows_raw if rows_raw is not None else json.dumps([] if rows is None else rows),
+        withdraws_json=withdraws_raw if withdraws_raw is not None else json.dumps([] if withdraws is None else withdraws),
+    )
     replacements = {
         "{{ event_name }}": event,
         "{{ user.gen_session.id }}": "test-session",
@@ -195,17 +209,6 @@ def _render(
         "{{ us.service.category }}": category,
         "{{ us.service_id }}": service_id,
         "{{ us.user_id }}": USER,
-        "# {{ IF event_name == 'ACTIVATE' OR event_name == 'PROLONGATE' }}": "",
-        "# {{ IF us.service.category == 'vpn-mz-test' }}": "",
-        "# {{ IF us.service.settings.remnawave.traffic_limit_strategy.upper == 'MONTH' }}": "",
-        "# {{ IF us.service_id == 3 OR us.service_id == 4 OR us.service_id == 5 OR us.service_id == 6 }}": "",
-        "# {{ END }}": "",
-        "{{ toJson(user.services.items(where = { service_id = 17, status = 'ANY' }).pluck('pairs')) }}": rows_raw
-        if rows_raw is not None
-        else json.dumps([] if rows is None else rows),
-        "{{ toJson(user.wd.items(where = { service_id = 17 }).pluck('pairs')) }}": withdraws_raw
-        if withdraws_raw is not None
-        else json.dumps([] if withdraws is None else withdraws),
         "{{ toJson(user.login) }}": json.dumps("alice"),
         "{{ toJson(user.full_name) }}": json.dumps("Alice Example"),
         "{{ toJson(user.settings.telegram.login) }}": json.dumps("alice_tg"),
@@ -425,22 +428,23 @@ class ParentAddonTests(unittest.TestCase):
         self.assertEqual(base["code"], 0, base["stderr"])
         self.assertEqual(base["patch"]["trafficLimitBytes"], BASE)
 
-    def test_history_reads_only_for_standard_activate_and_prolongate(self) -> None:
+    def test_history_reads_only_for_one_matching_month_parent(self) -> None:
         text = TEMPLATE.read_text(encoding="utf-8")
         self.assertNotIn("service(17)", text)
-        self.assertNotIn("parent_service_ids", text)
-        start = text.index("# {{ IF event_name == 'ACTIVATE' OR event_name == 'PROLONGATE' }}")
-        end = text.index("# {{ END }}\n# {{ END }}\n# {{ END }}\n# {{ END }}", start)
+        self.assertNotIn("service_id = 17", text)
+        self.assertNotIn("vpn-mz-test", text)
+        self.assertIn("parent_service_ids", text)
+        start = text.index("# BEGIN_TESTABLE addon_match")
+        end = text.index("# END_TESTABLE addon_match", start)
         block = text[start:end]
-        services_call = "toJson(user.services.items(where = { service_id = 17, status = 'ANY' }).pluck('pairs'))"
-        withdraws_call = "toJson(user.wd.items(where = { service_id = 17 }).pluck('pairs'))"
+        services_call = "toJson(user.services.items(where = { service_id = addon_id, status = 'ANY' }).pluck('pairs'))"
+        withdraws_call = "toJson(user.wd.items(where = { service_id = addon_id }).pluck('pairs'))"
         self.assertEqual(text.count(services_call), 1)
         self.assertEqual(text.count(withdraws_call), 1)
         self.assertIn(services_call, block)
         self.assertIn(withdraws_call, block)
-        self.assertIn("# {{ IF us.service.category == 'vpn-mz-test' }}", block)
-        self.assertIn("# {{ IF us.service.settings.remnawave.traffic_limit_strategy.upper == 'MONTH' }}", block)
-        self.assertIn("# {{ IF us.service_id == 3 OR us.service_id == 4 OR us.service_id == 5 OR us.service_id == 6 }}", block)
+        self.assertIn("event_name == 'ACTIVATE' OR event_name == 'PROLONGATE'", block)
+        self.assertIn("traffic_limit_strategy.upper == 'MONTH'", block)
         outside = text[:start] + text[end:]
         self.assertNotIn(services_call, outside)
         self.assertNotIn(withdraws_call, outside)

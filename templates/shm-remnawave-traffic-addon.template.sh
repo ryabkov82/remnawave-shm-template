@@ -94,6 +94,13 @@ __SHM_JSON__{{ toJson(us.service.settings) }}
 __SHM_CATALOG_JSON__
 )"
 CATALOG_JSON="${CATALOG_JSON#__SHM_JSON__}"
+# Only the parent service id, category and traffic fields. The parent config
+# can contain a bot key and is never copied into this script.
+PARENT_CATALOG_JSON="$(cat <<'__SHM_PARENT_CATALOG__'
+__SHM_JSON__{{ SET parent_catalog = []; FOREACH svc IN services.items; SET listed = 0; IF us.service.settings.traffic_addon; FOREACH pid IN us.service.settings.traffic_addon.parent_service_ids; IF pid == svc.service_id; SET listed = 1; END; END; END; IF listed; parent_catalog.push({ service_id => svc.service_id, category => svc.category, traffic_limit_bytes => svc.settings.remnawave.traffic_limit_bytes, traffic_limit_strategy => svc.settings.remnawave.traffic_limit_strategy }); END; END; toJson(parent_catalog) }}
+__SHM_PARENT_CATALOG__
+)"
+PARENT_CATALOG_JSON="${PARENT_CATALOG_JSON#__SHM_JSON__}"
 # pairs — скалярный get. Template Toolkit вызывает get списком, и toJson
 # превращает одну запись списания в плоский массив. CREATE и REMOVE читают
 # одно и то же выражение.
@@ -109,17 +116,15 @@ ADDON_WITHDRAWS_JSON="null"
 # status=ANY снимает исключение REMOVED. pluck('pairs') — скалярный get,
 # поэтому toJson получает массив записей, а не объекты или первый элемент.
 ADDON_SERVICES_JSON="$(cat <<'__SHM_ADDON_SERVICES__'
-__SHM_JSON__{{ toJson(user.services.items(where = { service_id = 17, status = 'ANY' }).pluck('pairs')) }}
+__SHM_JSON__{{ toJson(user.services.items(where = { service_id = us.service_id, status = 'ANY' }).pluck('pairs')) }}
 __SHM_ADDON_SERVICES__
 )"
 ADDON_WITHDRAWS_JSON="$(cat <<'__SHM_ADDON_WITHDRAWS__'
-__SHM_JSON__{{ toJson(user.wd.items(where = { service_id = 17 }).pluck('pairs')) }}
+__SHM_JSON__{{ toJson(user.wd.items(where = { service_id = us.service_id }).pluck('pairs')) }}
 __SHM_ADDON_WITHDRAWS__
 )"
 # {{ END }}
 
-EXPECTED_SERVICE_ID="17"
-EXPECTED_CATEGORY="traffic-add-vff"
 MAX_BYTES="9007199254740991"
 
 PURCHASE_ID=""
@@ -280,6 +285,41 @@ _require_parent() {
     parent_in_progress) stop_temporary "parent_in_progress" ;;
     *) stop_permanent "${reason}" ;;
   esac
+  _assert_parent_catalog "${dest}"
+}
+
+# Settings are not a source of the pack volume or the parent base. Both must
+# equal the service catalog rendered above. A mismatch leaves the panel as it
+# is. Optional brand and category, when the purchase sent them, must match.
+_assert_settings_match_addon_catalog() {
+  jq -e -n --argjson settings "${SETTINGS_JSON}" --argjson catalog "${CATALOG_JSON}" --arg cost "${CATALOG_COST}" --arg category "${ADDON_CATEGORY}" '
+    def cents:
+      (if type == "number" then tostring elif type == "string" then . else "" end) as $t
+      | if ($t | test("^[0-9]+(\\.[0-9]{1,2})?$")) then
+          $t | capture("^(?<w>[0-9]+)(?:\\.(?<f>[0-9]{1,2}))?$") as $p
+          | ($p.w | tonumber) * 100 + ((($p.f // "") + "00")[0:2] | tonumber)
+        else -1 end;
+    ($catalog.traffic_addon) as $addon
+    | ($settings.addon_bytes == $addon.bytes)
+    and (($settings.expected_amount | cents) == ($cost | cents))
+    and (($settings.expected_amount | cents) > 0)
+    and (($settings.brand // null) == null or $settings.brand == $addon.brand)
+    and (($settings.category // null) == null or $settings.category == $category)
+  ' >/dev/null || stop_permanent "bad_settings"
+}
+
+_assert_parent_catalog() {
+  local file="$1"
+  jq -e --argjson settings "${SETTINGS_JSON}" --argjson catalog "${CATALOG_JSON}" --argjson parents "${PARENT_CATALOG_JSON}" '
+    ($catalog.traffic_addon) as $addon
+    | (.data[0].service_id | tonumber) as $sid
+    | [ $parents[] | select(.service_id == $sid) ] as $hit
+    | ($hit | length) == 1
+    and $hit[0].category == $addon.parent_category
+    and $hit[0].traffic_limit_strategy == "MONTH"
+    and ($hit[0].traffic_limit_bytes | type) == "number"
+    and $hit[0].traffic_limit_bytes == $settings.base_limit_bytes
+  ' "${file}" >/dev/null || stop_permanent "bad_settings"
 }
 
 _panel_file() {
@@ -493,10 +533,10 @@ _refresh_addon_history() {
     if [[ "${code}" != "200" ]]; then
       stop_temporary "history_stale"
     fi
-    if ! jq -e --arg id "${id}" '
+    if ! jq -e --arg id "${id}" --arg addon "${ADDON_SERVICE_ID}" '
       (.data | type) == "array" and (.data | length) == 1
       and (.data[0].user_service_id | tostring) == $id
-      and ((.data[0].service_id | tostring) == "17")
+      and ((.data[0].service_id | tostring) == $addon)
       and ((.data[0].status) as $status
         | ["INIT","NOT PAID","PROGRESS","ACTIVE","BLOCK","REMOVED","ERROR"] | index($status) != null)
       and (.data[0] | has("expire"))
@@ -508,7 +548,7 @@ _refresh_addon_history() {
       || stop_temporary "history_stale"
   done < <(jq -r '.[].user_service_id' <<<"${rows_json}")
 
-  encoded="$(jq -rn '{service_id: 17} | @uri')" || stop_temporary "history_stale"
+  encoded="$(jq -rn --arg addon "${ADDON_SERVICE_ID}" '{service_id: ($addon | tonumber)} | @uri')" || stop_temporary "history_stale"
   offset=0
   pages=0
   expected=""
@@ -519,7 +559,7 @@ _refresh_addon_history() {
     if [[ "${code}" != "200" ]]; then
       stop_temporary "history_stale"
     fi
-    if ! jq -e '
+    if ! jq -e --arg addon "${ADDON_SERVICE_ID}" '
       def money:
         (if type == "number" then tostring elif type == "string" then . else "" end)
         | test("^[0-9]+(\\.[0-9]{1,2})?$");
@@ -528,7 +568,7 @@ _refresh_addon_history() {
       and all(.data[];
         type == "object"
         and ((.user_service_id | tostring) | test("^[1-9][0-9]*$"))
-        and ((.service_id | tostring) == "17")
+        and ((.service_id | tostring) == $addon)
         and (.withdraw_id | type) == "number" and (.withdraw_id | floor) == .withdraw_id and .withdraw_id > 0
         and (.user_id | type) == "number" and (.user_id | floor) == .user_id and .user_id > 0
         and (.withdraw_date | type) == "string" and (.withdraw_date | length) > 0
@@ -569,7 +609,7 @@ _refresh_addon_history() {
   if [[ -z "${expected}" ]] || (( offset != expected )); then
     stop_temporary "history_stale"
   fi
-  merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" '
+  merged="$(jq -c -n --argjson rows "${rows_json}" --argjson live "${live}" --argjson paid "${paid}" --arg self "${ADDON_US_ID:-}" --arg addon "${ADDON_SERVICE_ID}" '
     def cents:
       (if type == "number" then tostring elif type == "string" then . else "" end) as $t
       | if ($t | test("^[0-9]+(\\.[0-9]{1,2})?$")) then
@@ -580,7 +620,7 @@ _refresh_addon_history() {
     ($rows | map(.user_service_id | tostring)) as $ids
     | (reduce $live[] as $row ({}; .[$row.user_service_id | tostring] = $row)) as $by
     | if any($paid[];
-        ((.service_id | tostring) != "17")
+        ((.service_id | tostring) != $addon)
         or ((.withdraw_id | type) != "number")
         or ((.user_id | type) != "number")
         or ((.withdraw_date | type) != "string")
@@ -591,7 +631,7 @@ _refresh_addon_history() {
         ((.user_service_id | tostring) as $id | ($ids | index($id)) == null)
         and ($self == "" or (.user_service_id | tostring) != $self)
         and dated
-        and ((.service_id | tostring) == "17")
+        and ((.service_id | tostring) == $addon)
         and ((.total | cents) > 0)
       ) ] as $unknown
     | if ($unknown | length) > 0 then error("unknown") else . end
@@ -618,7 +658,7 @@ _other_live_pack() {
   if [[ -z "${withdraws//[[:space:]]/}" ]]; then
     withdraws="[]"
   fi
-  jq -n -r --arg self "${ADDON_US_ID}" --arg parent "${PARENT_US_ID}" --arg user "${ADDON_USER_ID}" --arg now "${now_iso}" --argjson rows "${rows}" --argjson withdraws "${withdraws}" '
+  jq -n -r --arg self "${ADDON_US_ID}" --arg parent "${PARENT_US_ID}" --arg user "${ADDON_USER_ID}" --arg addon "${ADDON_SERVICE_ID}" --arg now "${now_iso}" --argjson rows "${rows}" --argjson withdraws "${withdraws}" '
     def as_rows:
       if . == null then error("unreadable")
       elif type == "array" then
@@ -646,7 +686,7 @@ _other_live_pack() {
       dated
       and (.withdraw_id | type) == "number" and .withdraw_id > 0
       and (.user_id | tostring) == $user
-      and (.service_id | tostring) == "17"
+      and (.service_id | tostring) == $addon
       and (.total | cents) == $expected;
     ($rows | as_rows) as $list
     | ($withdraws | as_rows) as $paid
@@ -859,7 +899,8 @@ _finish_remove() {
   if [[ "${parent_code}" == "200" ]]; then
     reason="$(_parent_kind "${parent_file}")" || stop_temporary "parent_unreadable"
     case "${reason}" in
-      owned|removed|deleted) ;;
+      owned|removed) _assert_parent_catalog "${parent_file}" ;;
+      deleted) ;;
       foreign) stop_permanent "parent_not_owned" ;;
       *) stop_temporary "parent_unreadable" ;;
     esac
@@ -930,26 +971,26 @@ CATALOG_COST="$(_scalar "${_RAW_COST}")" || stop_permanent "bad_catalog_cost"
 [[ "${EVENT}" == "CREATE" || "${EVENT}" == "REMOVE" ]] || stop_permanent "unexpected_event"
 [[ "${ADDON_US_ID}" =~ ^[1-9][0-9]*$ ]] || stop_permanent "bad_addon_id"
 [[ "${ADDON_USER_ID}" =~ ^[1-9][0-9]*$ ]] || stop_permanent "bad_user_id"
-[[ "${ADDON_SERVICE_ID}" == "${EXPECTED_SERVICE_ID}" ]] || stop_permanent "unexpected_service"
-[[ "${ADDON_CATEGORY}" == "${EXPECTED_CATEGORY}" ]] || stop_permanent "unexpected_category"
+[[ "${ADDON_SERVICE_ID}" =~ ^[1-9][0-9]*$ ]] || stop_permanent "unexpected_service"
+[[ "${ADDON_CATEGORY}" =~ ^[a-z0-9][a-z0-9-]{0,15}$ ]] || stop_permanent "unexpected_category"
 
 SETTINGS_JSON="$(_json_or_null "${SETTINGS_JSON}")" || stop_permanent "bad_settings"
 WITHDRAW_JSON="$(_json_or_null "${WITHDRAW_JSON}")" || stop_temporary "withdraw_unreadable"
-if [[ "${EVENT}" == "CREATE" ]]; then
-  CATALOG_JSON="$(_json_or_null "${CATALOG_JSON}")" || stop_permanent "bad_catalog"
-  jq -e '
-    .traffic_addon.brand == "vff"
-    and .traffic_addon.parent_category == "vpn-mz-test"
-    and (.traffic_addon.parent_service_ids | type == "array" and length > 0)
-    and (.traffic_addon.parent_service_ids | all(type == "number" and . > 0))
-    and (.traffic_addon.bytes | type == "number" and . > 0)
-    and .traffic_addon.strategy == "MONTH"
-    and .traffic_addon.period == "remnawave_monthly_reset"
-    and .traffic_addon.reset_cron == "20 0 1 * *"
-    and .traffic_addon.reset_timezone == "UTC"
-    and .traffic_addon.max_purchases_per_period == 1
-  ' >/dev/null <<<"${CATALOG_JSON}" || stop_permanent "unsupported_catalog"
-fi
+CATALOG_JSON="$(_json_or_null "${CATALOG_JSON}")" || stop_permanent "bad_catalog"
+PARENT_CATALOG_JSON="$(_json_or_null "${PARENT_CATALOG_JSON}")" || stop_permanent "bad_catalog"
+jq -e --argjson max "${MAX_BYTES}" '
+  (.traffic_addon.brand | type) == "string" and (.traffic_addon.brand | length) > 0
+  and (.traffic_addon.parent_category | type) == "string" and (.traffic_addon.parent_category | length) > 0
+  and (.traffic_addon.parent_service_ids | type == "array" and length > 0)
+  and (.traffic_addon.parent_service_ids | all(type == "number" and . > 0))
+  and ((.traffic_addon.parent_service_ids | unique | length) == (.traffic_addon.parent_service_ids | length))
+  and (.traffic_addon.bytes | type == "number" and . > 0 and . <= $max)
+  and .traffic_addon.strategy == "MONTH"
+  and .traffic_addon.period == "remnawave_monthly_reset"
+  and .traffic_addon.reset_cron == "20 0 1 * *"
+  and .traffic_addon.reset_timezone == "UTC"
+  and .traffic_addon.max_purchases_per_period == 1
+' >/dev/null <<<"${CATALOG_JSON}" || stop_permanent "unsupported_catalog"
 
 PURCHASE_ID="$(jq -r '.purchase_id // empty' <<<"${SETTINGS_JSON}")"
 PARENT_US_ID="$(jq -r '.parent_user_service_id // empty' <<<"${SETTINGS_JSON}")"
@@ -973,11 +1014,12 @@ jq -e -n --argjson row "${SETTINGS_JSON}" --arg start "${START_AT}" --arg end "$
 BASE_LIMIT="$(jq -r '.base_limit_bytes' <<<"${SETTINGS_JSON}")"
 ADDON_LIMIT="$(jq -r '.addon_bytes' <<<"${SETTINGS_JSON}")"
 APPLIED_LIMIT="$(jq -r '.applied_limit_bytes' <<<"${SETTINGS_JSON}")"
+_assert_settings_match_addon_catalog
 _traffic_lock_acquire "${PARENT_US_ID}"
 
 STAGE="payment"
 log "catalog_cost=${CATALOG_COST} addon_bytes=${ADDON_LIMIT}"
-paid="$(jq -r --argjson settings "${SETTINGS_JSON}" --arg us "${ADDON_US_ID}" --arg user "${ADDON_USER_ID}" --arg service "${EXPECTED_SERVICE_ID}" '
+paid="$(jq -r --argjson settings "${SETTINGS_JSON}" --arg us "${ADDON_US_ID}" --arg user "${ADDON_USER_ID}" --arg service "${ADDON_SERVICE_ID}" '
   def cents:
     (if type == "number" then tostring elif type == "string" then . else "" end) as $t
     | if ($t | test("^[0-9]+(\\.[0-9]{1,2})?$")) then
