@@ -1035,10 +1035,6 @@ _addon_limit_decision() {
       echo "preserve"
       return 0
     fi
-    if [[ "${ADDON_MATCH_MODE}" != "unlinked" && "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
-      echo "preserve"
-      return 0
-    fi
     if [[ ! "${PANEL_TRAFFIC_LIMIT}" =~ ^[0-9]+$ ]]; then
       fail "panel traffic limit is unreadable; refusing to replace it"
     fi
@@ -1060,10 +1056,6 @@ _addon_limit_decision() {
   settings_base="${rest%%:*}"
   addon_bytes="${rest#*:}"
   if [[ "${settings_base}" != "${base}" ]]; then
-    echo "preserve"
-    return 0
-  fi
-  if [[ "${ADDON_MATCH_MODE}" != "unlinked" && "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
     echo "preserve"
     return 0
   fi

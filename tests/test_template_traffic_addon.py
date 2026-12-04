@@ -455,7 +455,7 @@ def _render(
             parents.append({
                 "service_id": service_id,
                 "category": category,
-                "traffic_limit_bytes": BASE,
+                "traffic_limit_bytes": addon.get("parent_bytes", BASE),
                 "traffic_limit_strategy": "MONTH",
             })
     text, replaced = re.subn(
@@ -944,14 +944,13 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         self.assert_clean(world, result)
 
-    def test_19_later_catalog_change_does_not_rewrite_the_panel(self) -> None:
+    def test_19_paid_pack_keeps_its_volume_after_the_catalog_changes(self) -> None:
         period = _open_period()
         world = World(period)
         result = self._execute(world, catalog=_catalog(bytes_value=1))
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(_reason(result), "bad_settings")
-        self.assertEqual(_patches(world), [])
-        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_patches(world)[0]["body"]["trafficLimitBytes"], TARGET)
+        self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         self.assert_clean(world, result)
 
     def test_21_repeat_after_period_end_does_not_grant(self) -> None:
@@ -1280,17 +1279,26 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(world.user["trafficLimitBytes"], TARGET)
         self.assertNotIn("150", result.stdout + result.stderr)
         self.assert_clean(world, result)
-        mismatch = World(period)
-        refused = self._execute(
-            mismatch,
+        changed = World(period)
+        kept = self._execute(
+            changed,
             settings=settings,
             withdraw=_withdraw(True, total=200.50),
             cost="150.00",
         )
+        self.assertEqual(kept.returncode, 0, kept.stdout + kept.stderr)
+        self.assertEqual(changed.user["trafficLimitBytes"], TARGET)
+        unpaid = World(period)
+        refused = self._execute(
+            unpaid,
+            settings=settings,
+            withdraw=_withdraw(False, total=200.50),
+            cost="150.00",
+        )
         self.assertEqual(refused.returncode, 1)
         self.assertEqual(_reason(refused), "bad_settings")
-        self.assertEqual(_patches(mismatch), [])
-        self.assertEqual(mismatch.user["trafficLimitBytes"], BASE)
+        self.assertEqual(_patches(unpaid), [])
+        self.assertEqual(unpaid.user["trafficLimitBytes"], BASE)
 
     def test_parent_not_active_is_rejected(self) -> None:
         period = _open_period()
@@ -1349,6 +1357,31 @@ class TrafficAddonTests(DisableEnvProxiesMixin, TestCase):
         self.assertEqual(len(_patches(world)), 1)
         self.assertEqual(_patches(world)[0]["body"]["trafficLimitBytes"], BASE)
         self.assert_clean(world, result)
+
+    def test_remove_finishes_a_paid_pack_after_the_catalog_price_changes(self) -> None:
+        period = "2026-11"
+        _, end = _period_bounds(period)
+        world = World(period)
+        world.user["trafficLimitBytes"] = TARGET
+        world.user["lastTrafficResetAt"] = end.replace("Z", ".000Z")
+        catalog = _catalog()
+        catalog["traffic_addon"] = {**catalog["traffic_addon"], "bytes": 1}
+        result = self._remove(world, _stamp_epoch(end) + 3600, catalog=catalog, cost="200.00")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(_reason(result), "restored")
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
+        self.assert_clean(world, result)
+
+    def test_changed_parent_base_does_not_rewrite_the_panel(self) -> None:
+        period = _open_period()
+        world = World(period)
+        catalog = _catalog()
+        catalog["traffic_addon"] = {**catalog["traffic_addon"], "parent_bytes": 1}
+        result = self._execute(world, catalog=catalog)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(_reason(result), "stored_base_unconfirmed")
+        self.assertEqual(_patches(world), [])
+        self.assertEqual(world.user["trafficLimitBytes"], BASE)
 
     def test_remove_repeat_is_success_without_patch(self) -> None:
         period = "2026-11"

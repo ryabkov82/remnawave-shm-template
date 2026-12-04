@@ -319,7 +319,7 @@ _assert_parent_catalog() {
     and $hit[0].traffic_limit_strategy == "MONTH"
     and ($hit[0].traffic_limit_bytes | type) == "number"
     and $hit[0].traffic_limit_bytes == $settings.base_limit_bytes
-  ' "${file}" >/dev/null || stop_permanent "bad_settings"
+  ' "${file}" >/dev/null || stop_permanent "stored_base_unconfirmed"
 }
 
 _panel_file() {
@@ -1014,7 +1014,6 @@ jq -e -n --argjson row "${SETTINGS_JSON}" --arg start "${START_AT}" --arg end "$
 BASE_LIMIT="$(jq -r '.base_limit_bytes' <<<"${SETTINGS_JSON}")"
 ADDON_LIMIT="$(jq -r '.addon_bytes' <<<"${SETTINGS_JSON}")"
 APPLIED_LIMIT="$(jq -r '.applied_limit_bytes' <<<"${SETTINGS_JSON}")"
-_assert_settings_match_addon_catalog
 _traffic_lock_acquire "${PARENT_US_ID}"
 
 STAGE="payment"
@@ -1037,7 +1036,12 @@ paid="$(jq -r --argjson settings "${SETTINGS_JSON}" --arg us "${ADDON_US_ID}" --
 ' <<<"${WITHDRAW_JSON}")" || stop_temporary "withdraw_unreadable"
 case "${paid}" in
   ok) ;;
-  unpaid) stop_temporary "payment_not_confirmed" ;;
+  unpaid)
+    # A new purchase must match the catalog price and volume. An already
+    # paid pack keeps the terms stored on its user service.
+    _assert_settings_match_addon_catalog
+    stop_temporary "payment_not_confirmed"
+    ;;
   *) stop_permanent "payment_mismatch" ;;
 esac
 

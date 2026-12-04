@@ -107,7 +107,13 @@ grant 1 "${PACK}" $((1 + PACK))
 PANEL_TRAFFIC_LIMIT="${BASE}"
 check "tampered base is not applied" "$(run_decision "${BASE}")" "preserve"
 grant "${BASE}" 1 $((BASE + 1))
-check "tampered volume is not applied" "$(run_decision "${BASE}")" "preserve"
+PANEL_TRAFFIC_LIMIT="${BASE}"
+check "stored volume survives a catalog change" "$(run_decision "${BASE}")" "use $((BASE + 1))"
+ADDON_SERVICES_JSON="$(jq -nc --argjson sid "${ADDON_SERVICE_ID}" --argjson base "${BASE}" '[{
+    user_service_id:900, service_id:$sid, status:"ACTIVE", expire:"2026-12-01 03:20:00",
+    settings:{parent_user_service_id:18432, period:"2026-11", period_starts_at:"2026-11-01T00:20:00Z", period_ends_at:"2026-12-01T00:20:00Z",
+      base_limit_bytes:$base, addon_bytes:1, applied_limit_bytes:$base, expected_amount:"150.00", purchase_id:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]')"
+check "inconsistent stored volume is not applied" "$(run_decision "${BASE}")" "preserve"
 
 for parent in 10 11 12 13; do
   PARENT_SERVICE_ID="${parent}"
