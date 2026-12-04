@@ -68,6 +68,23 @@ export ADDON_MATCH_MODE=none ADDON_HISTORY_MODE=skip ADDON_SERVICE_ID="" ADDON_C
 export ADDON_SERVICES_JSON='[]' ADDON_WITHDRAWS_JSON='[]' PANEL_TRAFFIC_LIMIT="${BASE}" REFRESH_RC=0
 check "no addon uses catalog" "$(run_decision "${BASE}")" "use ${BASE}"
 
+ADDON_MATCH_MODE=unlinked ADDON_HISTORY_MODE=read ADDON_SERVICE_ID=17
+grant
+PANEL_TRAFFIC_LIMIT="${TOTAL}"
+check "unlinked pack is not lowered" "$(run_decision "${BASE}")" "use ${TOTAL}"
+ADDON_SERVICES_JSON='[]'
+ADDON_WITHDRAWS_JSON='[]'
+PANEL_TRAFFIC_LIMIT=0
+check "unlinked unlimited promotion uses catalog" "$(run_decision "${BASE}")" "use ${BASE}"
+PANEL_TRAFFIC_LIMIT="${TOTAL}"
+check "unlinked empty history uses catalog" "$(run_decision "${BASE}")" "use ${BASE}"
+ADDON_SERVICES_JSON='null'
+check "unlinked unreadable history keeps panel" "$(run_decision "${BASE}")" "preserve"
+ADDON_MATCH_MODE=none ADDON_HISTORY_MODE=skip
+ADDON_SERVICES_JSON='[]'
+ADDON_WITHDRAWS_JSON='[]'
+PANEL_TRAFFIC_LIMIT="${BASE}"
+
 ADDON_MATCH_MODE=ambiguous
 check "ambiguous keeps panel" "$(run_decision "${BASE}")" "preserve"
 

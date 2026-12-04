@@ -149,12 +149,14 @@ PARENT_CATEGORY="{{ us.service.category }}"
 PARENT_SERVICE_ID="{{ us.service_id }}"
 PARENT_US_ID="{{ us.id }}"
 PARENT_USER_ID="{{ us.user_id }}"
-# Pack history is queried only for ACTIVATE/PROLONGATE of one MONTH parent
-# that has exactly one well-formed addon in the service catalog.
-# items() unpacks the Template Toolkit hash. status=ANY keeps REMOVED rows.
-# No limit is passed. pluck('pairs') returns plain rows for toJson.
-# Spool parses this template inside SSH send, immediately before the command
-# runs. Other events leave the sentinels below.
+# Pack history is queried for ACTIVATE/PROLONGATE of a MONTH parent.
+# services.items is the whole services table: SHM adds LIMIT only when the
+# object has one, and this template does not set one. Deleted rows stay in
+# that list. Exactly one live well-formed addon reads that service. A deleted
+# or malformed reference is ambiguous and keeps the panel limit. No live
+# reference still reads purchases of this parent, so a missing catalog link
+# cannot be treated as proof that no paid pack exists. Other events leave the
+# sentinels below.
 ADDON_HISTORY_MODE="skip"
 ADDON_SERVICES_JSON="null"
 ADDON_WITHDRAWS_JSON="null"
@@ -168,16 +170,21 @@ ADDON_CATALOG_BYTES=""
 # {{ SET addon_bad = 0 }}
 # {{ SET addon_id = 0 }}
 # {{ SET addon_bytes = 0 }}
+# {{ SET addon_seen = 0 }}
 # {{ FOREACH svc IN services.items }}
+# {{ SET addon_seen = addon_seen + 1 }}
 # {{ SET listed = 0 }}
-# {{ IF svc.settings.traffic_addon AND ! svc.deleted }}
+# {{ IF svc.settings.traffic_addon }}
 # {{ FOREACH pid IN svc.settings.traffic_addon.parent_service_ids }}
 # {{ IF pid == us.service_id }}
 # {{ SET listed = 1 }}
 # {{ END }}
 # {{ END }}
 # {{ END }}
-# {{ IF listed }}
+# {{ IF listed AND svc.deleted }}
+# {{ SET addon_bad = addon_bad + 1 }}
+# {{ END }}
+# {{ IF listed AND ! svc.deleted }}
 # {{ SET well = 1 }}
 # {{ IF svc.service_id < 1 OR svc.service_id == us.service_id }}
 # {{ SET well = 0 }}
@@ -233,6 +240,20 @@ ADDON_SERVICES_JSON="${ADDON_SERVICES_JSON#__SHM_JSON__}"
 ADDON_WITHDRAWS_JSON="$(cat <<'__SHM_ADDON_WITHDRAWS_JSON__'
 __SHM_JSON__{{ toJson(user.wd.items(where = { service_id = addon_id }).pluck('pairs')) }}
 __SHM_ADDON_WITHDRAWS_JSON__
+)"
+ADDON_WITHDRAWS_JSON="${ADDON_WITHDRAWS_JSON#__SHM_JSON__}"
+# {{ ELSE }}
+ADDON_MATCH_MODE="unlinked"
+ADDON_CATALOG_ROWS="{{ addon_seen }}"
+ADDON_HISTORY_MODE="read"
+ADDON_SERVICES_JSON="$(cat <<'__SHM_UNLINKED_SERVICES_JSON__'
+__SHM_JSON__{{ SET unlinked_services = []; FOREACH row IN user.services.items(where = { status = 'ANY' }); IF row.settings.parent_user_service_id; unlinked_services.push(row.pairs); END; END; toJson(unlinked_services) }}
+__SHM_UNLINKED_SERVICES_JSON__
+)"
+ADDON_SERVICES_JSON="${ADDON_SERVICES_JSON#__SHM_JSON__}"
+ADDON_WITHDRAWS_JSON="$(cat <<'__SHM_UNLINKED_WITHDRAWS_JSON__'
+__SHM_JSON__{{ SET unlinked_withdraws = []; FOREACH row IN user.wd.items; IF row.user_service_id; unlinked_withdraws.push(row.pairs); END; END; toJson(unlinked_withdraws) }}
+__SHM_UNLINKED_WITHDRAWS_JSON__
 )"
 ADDON_WITHDRAWS_JSON="${ADDON_WITHDRAWS_JSON#__SHM_JSON__}"
 # {{ END }}
@@ -839,13 +860,12 @@ _refresh_addon_history() {
 }
 
 # Prints "use <bytes>" or "preserve". A non-MONTH tariff gets the catalog
-# value and does not read pack history. No matching addon does the same.
-# An ambiguous or contradictory catalog match keeps the panel limit.
-# A paid current pack is written only when its stored base equals this
-# service's catalog base, its stored volume equals the addon catalog, and
-# the panel limit is still that base or the saved total. Any other numeric
-# panel limit, including 0, is left in place. Unreadable history prints
-# preserve.
+# value and does not read pack history. An ambiguous catalog keeps the panel
+# limit. No live addon still consults purchases of this parent: a paid pack
+# is kept, and only a readable history with no current pack applies the
+# catalog base. That is what lets an ordinary subscription and a previously
+# unlimited Friends Connect promotion receive the base limit. Unreadable
+# history prints preserve, so the limit is not lowered without that proof.
 # BEGIN_TESTABLE addon_limit_decision
 _addon_limit_decision() {
   local base="$1"
@@ -857,12 +877,18 @@ _addon_limit_decision() {
     echo "preserve"
     return 0
   fi
-  if [[ "${ADDON_MATCH_MODE}" != "one" ]]; then
+  if [[ "${ADDON_MATCH_MODE}" == "one" ]]; then
+    if [[ "${ADDON_HISTORY_MODE}" != "read" || ! "${ADDON_SERVICE_ID}" =~ ^[1-9][0-9]*$ || ! "${ADDON_CATALOG_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "preserve"
+      return 0
+    fi
+  elif [[ "${ADDON_MATCH_MODE}" == "unlinked" ]]; then
+    if [[ "${ADDON_HISTORY_MODE}" != "read" ]]; then
+      echo "preserve"
+      return 0
+    fi
+  else
     echo "use ${base}"
-    return 0
-  fi
-  if [[ "${ADDON_HISTORY_MODE}" != "read" || ! "${ADDON_SERVICE_ID}" =~ ^[1-9][0-9]*$ || ! "${ADDON_CATALOG_BYTES}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "preserve"
     return 0
   fi
   local refresh_rc=0
@@ -884,7 +910,7 @@ _addon_limit_decision() {
     withdraws_json="[]"
   fi
   local classified
-  if ! classified="$(jq -n -er --arg parent "${PARENT_US_ID}" --arg user "${PARENT_USER_ID}" --arg addon "${ADDON_SERVICE_ID}" --argjson rows "${rows_json}" --argjson withdraws "${withdraws_json}" '
+  if ! classified="$(jq -n -er --arg parent "${PARENT_US_ID}" --arg user "${PARENT_USER_ID}" --arg addon "${ADDON_SERVICE_ID}" --arg mode "${ADDON_MATCH_MODE}" --argjson rows "${rows_json}" --argjson withdraws "${withdraws_json}" '
     def as_rows:
       if type == "array" then .
       elif type == "object" and .user_service_id != null then [.]
@@ -922,7 +948,7 @@ _addon_limit_decision() {
     ($rows | as_rows) as $services
     | ($withdraws | as_withdraws) as $paid
     | reduce $services[] as $row ({items:[]};
-          if ($row | type) != "object" or ($row.service_id | tostring) != $addon then error("row")
+          if ($row | type) != "object" or ($mode != "unlinked" and ($row.service_id | tostring) != $addon) then error("row")
           elif ($row.settings | type) != "object" then error("settings")
           elif ($row.settings.parent_user_service_id | tostring) != $parent then .
           elif ($row.settings | settings_ok | not) then error("settings")
@@ -934,7 +960,7 @@ _addon_limit_decision() {
                   (.withdraw_date | type) == "string" and (.withdraw_date | length) > 0
                   and (.withdraw_id | type) == "number" and .withdraw_id > 0
                   and (.user_id | tostring) == $user
-                  and (.service_id | tostring) == $addon
+                  and (.service_id | tostring) == ($row.service_id | tostring)
                   and (.total | cents) == ($row.settings.expected_amount | cents)
                 ) ] | length ) as $matches
               | ( [ $mine[] | select((.withdraw_date | type) == "string" and (.withdraw_date | length) > 0) ] | length ) as $dated
@@ -1005,7 +1031,11 @@ _addon_limit_decision() {
     rest="${early[0]#*:}"
     settings_base="${rest%%:*}"
     addon_bytes="${rest#*:}"
-    if [[ "${settings_base}" != "${base}" || "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
+    if [[ "${settings_base}" != "${base}" ]]; then
+      echo "preserve"
+      return 0
+    fi
+    if [[ "${ADDON_MATCH_MODE}" != "unlinked" && "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
       echo "preserve"
       return 0
     fi
@@ -1029,7 +1059,11 @@ _addon_limit_decision() {
   rest="${grants[0]#*:}"
   settings_base="${rest%%:*}"
   addon_bytes="${rest#*:}"
-  if [[ "${settings_base}" != "${base}" || "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
+  if [[ "${settings_base}" != "${base}" ]]; then
+    echo "preserve"
+    return 0
+  fi
+  if [[ "${ADDON_MATCH_MODE}" != "unlinked" && "${addon_bytes}" != "${ADDON_CATALOG_BYTES}" ]]; then
     echo "preserve"
     return 0
   fi

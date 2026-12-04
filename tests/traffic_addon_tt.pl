@@ -130,7 +130,7 @@ expect('vff parent', render_match('ACTIVATE', 3, 'vpn-mz-test', 'MONTH', $vff, $
 expect('fc promo', render_match('PROLONGATE', 16, 'vpn-mz-fc', 'MONTH', $vff, $fc), 'one|18|322122547200|read');
 expect('fc service 10', render_match('ACTIVATE', 10, 'vpn-mz-fc', 'MONTH', $fc), 'one|18|322122547200|read');
 expect('third brand', render_match('ACTIVATE', 31, 'vpn-gamma', 'MONTH', $vff, $fc, $gamma), 'one|21|322122547200|read');
-expect('premium has no addon', render_match('ACTIVATE', 15, 'vpn-mz-fc', 'MONTH', $vff, $fc, $premium), 'none|||skip');
+expect('premium has no addon', render_match('ACTIVATE', 15, 'vpn-mz-fc', 'MONTH', $vff, $fc, $premium), 'unlinked|||read');
 expect('non-month skips history', render_match('ACTIVATE', 16, 'vpn-mz-fc', 'NO_RESET', $fc), 'none|||skip');
 expect('other event skips history', render_match('BLOCK', 3, 'vpn-mz-test', 'MONTH', $vff), 'none|||skip');
 
@@ -140,7 +140,10 @@ my $second = addon_service(id => 22, category => 'traffic-add-fc', brand => 'fc'
 expect('two addons are ambiguous', render_match('ACTIVATE', 12, 'vpn-mz-fc', 'MONTH', $fc, $second), 'ambiguous|||skip');
 my $foreign = addon_service(id => 23, category => 'traffic-gamma', brand => 'gamma', parent_category => 'vpn-other', parents => [31]);
 expect('wrong parent category is ambiguous', render_match('ACTIVATE', 31, 'vpn-gamma', 'MONTH', $gamma, $foreign), 'ambiguous|||skip');
-expect('unrelated addon is ignored', render_match('ACTIVATE', 3, 'vpn-mz-test', 'MONTH', $fc), 'none|||skip');
+expect('unrelated addon is ignored', render_match('ACTIVATE', 3, 'vpn-mz-test', 'MONTH', $fc), 'unlinked|||read');
+my $deleted = addon_service(id => 17, category => 'traffic-add-vff', brand => 'vff', parent_category => 'vpn-mz-test', parents => [3, 4, 5, 6], deleted => 1);
+expect('deleted addon is ambiguous', render_match('PROLONGATE', 3, 'vpn-mz-test', 'MONTH', $deleted), 'ambiguous|||skip');
+expect('empty catalog is unlinked', render_match('PROLONGATE', 3, 'vpn-mz-test', 'MONTH'), 'unlinked|||read');
 
 my $parents = [
     parent_service(10, 'vpn-mz-fc', 322122547200, 'MONTH'),

@@ -172,6 +172,7 @@ def _render(
     panel_url: str = "https://panel.test",
     us_id: str = PARENT,
     inject_mocks: bool = True,
+    match_mode: str = "",
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
     # The live service catalog is resolved by Template Toolkit. This fixture
@@ -187,6 +188,7 @@ def _render(
         strategy=strategy,
         rows_json=rows_raw if rows_raw is not None else json.dumps([] if rows is None else rows),
         withdraws_json=withdraws_raw if withdraws_raw is not None else json.dumps([] if withdraws is None else withdraws),
+        force=match_mode,
     )
     replacements = {
         "{{ event_name }}": event,
@@ -396,14 +398,12 @@ class ParentAddonTests(unittest.TestCase):
         self.assertEqual(result["code"], 0, result["stderr"])
         self.assertEqual(result["patch"]["trafficLimitBytes"], BASE)
 
-    def test_friends_connect_and_premium_are_unchanged(self) -> None:
+    def test_friends_connect_and_premium_without_a_pack_use_the_catalog(self) -> None:
         friends = _run(
             "PROLONGATE",
             category="vpn-mz-fc",
             service_id="8",
             limit="111",
-            rows=[_row(status="REMOVED")],
-            withdraws=[_withdraw()],
         )
         self.assertEqual(friends["code"], 0, friends["stderr"])
         self.assertEqual(friends["patch"]["trafficLimitBytes"], 111)
@@ -412,11 +412,44 @@ class ParentAddonTests(unittest.TestCase):
             category="vpn-mz-test",
             service_id="14",
             limit="222",
-            rows=[_row(status="REMOVED")],
-            withdraws=[_withdraw()],
         )
         self.assertEqual(premium["code"], 0, premium["stderr"])
         self.assertEqual(premium["patch"]["trafficLimitBytes"], 222)
+        promo = _run(
+            "PROLONGATE",
+            category="vpn-mz-fc",
+            service_id="10",
+            limit="322122547200",
+            panel_limit=0,
+        )
+        self.assertEqual(promo["code"], 0, promo["stderr"])
+        self.assertEqual(promo["patch"]["trafficLimitBytes"], 322122547200)
+
+    def test_missing_catalog_link_keeps_a_paid_pack(self) -> None:
+        paid = dict(rows=[_row(status="ACTIVE")], withdraws=[_withdraw()])
+        for service_id, category in (("3", "vpn-mz-test"), ("10", "vpn-mz-fc"), ("31", "vpn-gamma")):
+            kept = _run(
+                "PROLONGATE",
+                category=category,
+                service_id=service_id,
+                panel_limit=TARGET,
+                match_mode="unlinked",
+                **paid,
+            )
+            self.assertEqual(kept["code"], 0, kept["stderr"])
+            self.assertEqual(kept["patch"]["trafficLimitBytes"], TARGET, service_id)
+        empty = _run("PROLONGATE", category="vpn-gamma", service_id="31", panel_limit=TARGET)
+        self.assertEqual(empty["code"], 0, empty["stderr"])
+        self.assertEqual(empty["patch"]["trafficLimitBytes"], BASE)
+        unread = _run(
+            "PROLONGATE",
+            category="vpn-gamma",
+            service_id="31",
+            panel_limit=TARGET,
+            rows_raw="null",
+        )
+        self.assertEqual(unread["code"], 0, unread["stderr"])
+        self.assertEqual(unread["patch"]["trafficLimitBytes"], TARGET)
 
     def test_bad_withdraw_total_on_removed_is_not_a_grant(self) -> None:
         rows = [_row(status="REMOVED")]
@@ -443,6 +476,8 @@ class ParentAddonTests(unittest.TestCase):
         self.assertEqual(text.count(withdraws_call), 1)
         self.assertIn(services_call, block)
         self.assertIn(withdraws_call, block)
+        self.assertIn("ADDON_MATCH_MODE=\"unlinked\"", block)
+        self.assertIn("row.settings.parent_user_service_id", block)
         self.assertIn("event_name == 'ACTIVATE' OR event_name == 'PROLONGATE'", block)
         self.assertIn("traffic_limit_strategy.upper == 'MONTH'", block)
         outside = text[:start] + text[end:]
