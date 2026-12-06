@@ -1,25 +1,34 @@
 # Subscription Naming — инфраструктурная миграция description (VFF / FC)
 
-Статус: подготовка (локальный review-кандидат). Миграция и выкладка не выполнялись.
+Статус: production release. Принятые ревизии: vpnbot —
+`8bd8a62ea58d59a3187bb084e4373f859de13ec7`, remnawave-shm-template —
+`6350262ad8daa8503e8436395fd31f24f1e10cb6`, vff-remnawave-auto —
+`2e0ec2f0aa54c199a55e6605306089ef01896bbd`. Выложено и принято 2026-12-06.
 
 ## Контекст
 
-- Remnawave 3.4.8; SHM 3.7.0.
+- Remnawave Panel 3.4.8; SHM 3.7.0.
 - Единственный писатель `users.description` до текущего изменения — SHM-шаблон
   CREATE (`SHM: login=..., name=..., url=...`). UPDATE/ACTIVATE/PROLONGATE description не пишут.
-- Прикладная часть vpnbot (ветка `review/subscription-naming`, ревизия `79dbf81`) синхронизирует
-  пользовательское имя в `description` (суффикс ` (имя)`) с защитой `SyncProtected`.
-- External Squad profile-title переключается на `rwEncodeBase64:<Brand>{{DESCRIPTION}}`.
+- Прикладная часть vpnbot (`8bd8a62`) синхронизирует пользовательское имя в `description`
+  (суффикс ` (имя)`) с защитой `SyncProtected`.
+- External Squad profile-title фактически работает как
+  `rwEncodeBase64:VPN for Friends{{DESCRIPTION}}` и
+  `rwEncodeBase64:Friends Connect{{DESCRIPTION}}`.
 
 ## Инвентаризация (2026-12-06)
 
-| Класс | Кол-во | Действие |
+| Класс | Кол-во | Фактический результат |
 |---|---|---|
-| `SHM:` (служебное) | 4903 | перенести **исходную строку целиком** в `user_meta.metadata.shm_service_info` (без разбора), очистить `description` |
+| `SHM:` (служебное) | 4915 | перенесено **исходной строкой** в `user_meta.metadata.shm_service_info`; `description` очищен |
 | пустое/null | 29 | без изменений |
-| прочее | 5 | **не трогать** (тестовые учётки) |
+| прочее | 5 | **не тронуто** (тестовые учётки) |
 
-`user_meta` — 0 строк (пусто).
+Миграция выполнена 2026-12-06. Проверка: 4954/4954, `conflict=0`, `error=0`,
+`missing=0`. Резервная копия:
+`/home/sergey/.local/state/vff-description-migration/backup.json`
+(SHA-256 `69aaf5f81b890b01205204336a8c1504842fcb6e8f5a35cfd3fd6f926f1b5ce9`,
+4920 записей: 4915 `SHM:` + 5 прочих). Backup не изменяется.
 
 Пять «прочих» description — тестовые/rollout-учётки, не клиенты:
 - `hy2-test-a`, `hy2-test-b` — «HY2 per-user auth test account; not a customer»
@@ -35,9 +44,9 @@
   (scope `metadata:upsert-user`); слияние выполняется на стороне клиента.
 - `PATCH /api/users` `{id, description}` — частичное обновление; `null` очищает.
 
-## Изменённые файлы (локально, не закоммичены)
+## Изменённые файлы (закоммичены)
 
-### remnawave-shm-template (worktree `remnawave-shm-template-naming`)
+### remnawave-shm-template (`6350262`)
 - `templates/shm-remnawave.template.sh` — CREATE: `description: null`, сервисная информация
   **исходной строкой** в `user_meta.metadata.shm_service_info` (идемпотентно: отсутствующее
   значение дополняется на повторном CREATE, существующее не перезаписывается; fail-closed
@@ -53,19 +62,31 @@
   (backfill, отсутствие перезаписи, fail-closed не-объект metadata, verbatim строка).
 - `tests/test_migrate_description.py` — юнит-тесты инструмента (INF-03..07).
 
-### vff-remnawave-auto (worktree `vff-remnawave-auto-naming`)
-- `inventory/group_vars/subscription/main.yml` — `profile_title` обоих squad с
-  `{% raw %}{{DESCRIPTION}}{% endraw %}` (итог рендера:
+### vff-remnawave-auto (`2e0ec2f`)
+- `inventory/group_vars/subscription/main.yml` — `profile_title` обоих squad:
+  `!unsafe "VPN for Friends{{DESCRIPTION}}"` и
+  `!unsafe "Friends Connect{{DESCRIPTION}}"` (итог рендера:
   `rwEncodeBase64:VPN for Friends{{DESCRIPTION}}`,
   `rwEncodeBase64:Friends Connect{{DESCRIPTION}}`).
 
-## Результаты тестирования
+## Результаты тестирования и приёмки
 
 - remnawave-shm-template: **300 тестов OK** (bash -n, python unittest; вкл. новые metadata-тесты).
 - vff-remnawave-auto: **59 тестов OK** (test_subpage_branding).
 - Jinja2-рендер инвентаря: точные ожидаемые значения подтверждены.
+- Production-шаблон `templates.remnawave` имеет SHA-256
+  `eccac373d36ddad9ee2b5e38fd7abd459128cbc838edc477fa0bfb8ee640afca`, совпадает с
+  файлом из `6350262`.
+- Фактическая приёмка 2026-12-06: миграция 4915/4915, verify 4954/4954; VFF и FC
+  выложены, naming-флаги `enabled=true`/`sync_enabled=true`; динамический profile-title
+  активен. VFF — `VPN for Friends (Семья)`, FC — `Friends Connect` (FC без пользовательских
+  имён на приёмке). Техническая и ручная приёмка владельцем пройдены.
 
-## План миграции
+## Миграция (выполнена)
+
+Выполнено 2026-12-06: 4915/4915, verify 4954/4954, `conflict=error=missing=0`.
+Резервная копия и её SHA-256 указаны выше и не изменяются. Ниже — процедура,
+использованная для миграции и пригодная для точечного восстановления.
 
 1. **dry-run**: `migrate_description.py --dry-run` — классификация и отчёт, без изменений.
 2. **backup-only**: `--backup-only` — неизменяемая копия (mkstemp 0600, без перезаписи)
@@ -98,7 +119,11 @@
 
 Пять «прочих» строк инструмент не трогает автоматически (ни migrate, ни restore).
 
-## План выкладки и отката
+## Выкладка и откат (выполнено)
+
+Выложено 2026-12-06: SHM-шаблон `6350262`, миграция 4915, dynamic profile-title,
+naming-флаги VFF/FC включены, приёмка пройдена. Ниже — выполненная
+последовательность и сохраняющаяся процедура отката.
 
 1. Выкладка нового SHM-шаблона (CREATE→user_meta, REMOVE→vpnbot_name_). Новые подписки
    создаются без служебного description.
@@ -124,8 +149,8 @@ Ansible (прежний profile_title) → `--restore` (восстановлен
 - **5 «прочих» description** (тестовые учётки) остаются в description; при включённом
   динамическом title их текст попадёт в profile-title этих учёток — не клиенты, допустимо;
   при желании очищаются вручную отдельным согласованным шагом.
-- **Масштаб**: ~4903 строк; операция пакетная — выполнять с контролем темпа и повторным
-  запуском (инструмент идемпотентен по verify).
+- **Масштаб**: 4915 строк; миграция выполнена пакетно с повторным verify
+  (инструмент идемпотентен; результат 4954/4954, conflict/error/missing=0).
 - **Scope токена**: требуется `metadata:get-user`, `metadata:upsert-user`, `users:read`,
   `users:update` (панельный токен `*` покрывает).
 - **UPSERT заменяет metadata целиком** — слияние только на клиенте (инструмент и шаблон
