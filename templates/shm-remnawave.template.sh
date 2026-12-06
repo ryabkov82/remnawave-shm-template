@@ -1547,7 +1547,7 @@ _user_metadata_read() {
   _require_user_id "${user_id}"
   body_file="$(mktemp)" || fail "Metadata read failed: mktemp failed"
   http_code="$(
-    curl -skS -o "${body_file}" -w "%{http_code}" \
+    curl -skS --max-time "$(_panel_max_time)" -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
       "${PANEL_URL}/api/metadata/user/${user_id}"
   )" && curl_rc=0 || curl_rc=$?
@@ -1588,7 +1588,7 @@ _user_description_read() {
   body_file="$(mktemp)" || fail "User read failed: mktemp failed"
   desc_file="$(mktemp)" || fail "User read failed: mktemp failed"
   http_code="$(
-    curl -skS -o "${body_file}" -w "%{http_code}" \
+    curl -skS --max-time "$(_panel_max_time)" -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
       "${PANEL_URL}/api/users/${user_id}"
   )" && curl_rc=0 || curl_rc=$?
