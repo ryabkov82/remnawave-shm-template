@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from tests.template_match import substitute_match
+
 import json
 import os
 import re
@@ -174,6 +176,31 @@ curl() {
     printf '%s' '200'
     return 0
   fi
+  if [[ "${url}" == *"/shm/v1/storage/manage/"* ]]; then
+    local store="${STORAGE_FILE:-}"
+    if [[ "${method}" == "PUT" || "${method}" == "POST" ]]; then
+      if [[ -n "${store}" && "${data}" == @* ]]; then
+        cp "${data#@}" "${store}"
+      fi
+      if [[ -n "${outfile}" && "${outfile}" != "/dev/null" ]]; then
+        printf '%s' '{"result":"successful"}' > "${outfile}"
+      fi
+      printf '%s' '200'
+      return 0
+    fi
+    if [[ -n "${store}" && -s "${store}" ]]; then
+      if [[ -n "${outfile}" && "${outfile}" != "/dev/null" ]]; then
+        cp "${store}" "${outfile}"
+      fi
+      printf '%s' '200'
+      return 0
+    fi
+    if [[ -n "${outfile}" && "${outfile}" != "/dev/null" ]]; then
+      printf '%s' '{"error":"Object not found. Check the ID."}' > "${outfile}"
+    fi
+    printf '%s' '404'
+    return 0
+  fi
   printf '%s' '200'
 }
 """
@@ -188,6 +215,7 @@ def _render_full(
     expire: str = "2026-12-31 23:59:59",
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
+    text = substitute_match(text)
     replacements = {
         "{{ event_name }}": event,
         "{{ user.gen_session.id }}": "test-session",
@@ -206,6 +234,9 @@ def _render_full(
         "{{ us.id }}": "42",
         "{{ server.settings.remnawave.sanitize_username }}": "false",
         "{{ us.expire }}": expire,
+        "{{ us.service.category }}": "",
+        "{{ us.service_id }}": "",
+        "{{ us.user_id }}": "",
         "{{ toJson(user.login) }}": json.dumps("alice"),
         "{{ toJson(user.full_name) }}": json.dumps("Alice Example"),
         "{{ toJson(user.settings.telegram.login) }}": json.dumps("alice_tg"),
@@ -249,6 +280,7 @@ def _run_event(
         env["RESET_LOG"] = reset_log
         env["PATCH_BODY"] = patch_body
         env["META_FILE"] = meta_file
+        env["STORAGE_FILE"] = os.path.join(tmp, "storage.json")
         proc = subprocess.run(
             ["bash", script],
             check=False,

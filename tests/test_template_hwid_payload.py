@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from tests.template_match import substitute_match
+
 import json
 import os
 import re
@@ -31,6 +33,7 @@ def _render(
     expire_safety_minutes: str = "0",
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
+    text = substitute_match(text)
     replacements = {
         "{{ event_name }}": "NOOP",
         "{{ user.gen_session.id }}": "test-session",
@@ -48,6 +51,9 @@ def _render(
         "{{ us.id }}": "42",
         "{{ server.settings.remnawave.sanitize_username }}": "false",
         "{{ us.expire }}": expire,
+        "{{ us.service.category }}": "",
+        "{{ us.service_id }}": "",
+        "{{ us.user_id }}": "",
         "{{ toJson(user.login) }}": json.dumps("alice"),
         "{{ toJson(user.full_name) }}": json.dumps("Alice Example"),
         "{{ toJson(user.settings.telegram.login) }}": json.dumps("alice_tg"),
