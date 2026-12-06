@@ -15,7 +15,7 @@
 
 | Класс | Кол-во | Действие |
 |---|---|---|
-| `SHM:` (служебное) | 4903 | перенести в `user_meta.metadata.shm_service_info`, очистить `description` |
+| `SHM:` (служебное) | 4903 | перенести **исходную строку целиком** в `user_meta.metadata.shm_service_info` (без разбора), очистить `description` |
 | пустое/null | 29 | без изменений |
 | прочее | 5 | **не трогать** (тестовые учётки) |
 
@@ -39,13 +39,18 @@
 
 ### remnawave-shm-template (worktree `remnawave-shm-template-naming`)
 - `templates/shm-remnawave.template.sh` — CREATE: `description: null`, сервисная информация
-  в `user_meta` через `_save_user_metadata` (merge, без перезаписи); REMOVE: удаление
-  `vpnbot_name_<us.id>` (best-effort); `_http_put` helper; версия v1.8.
-- `scripts/migrate_description.py` — инструмент миграции (dry-run / backup-only / apply / restore).
-- `tests/test_template_create_idempotent.py`, `tests/test_template_remove_idempotent.py`,
-  `tests/test_template_user_payload.py` — обновлены под новое поведение; добавлены
-  проверки metadata (сохранение hostile-текста как JSON, merge).
-- `tests/test_migrate_description.py` — юнит-тесты инструмента.
+  **исходной строкой** в `user_meta.metadata.shm_service_info` (идемпотентно: отсутствующее
+  значение дополняется на повторном CREATE, существующее не перезаписывается; fail-closed
+  чтение metadata; readback после записи); REMOVE: удаление `vpnbot_name_<us.id>`
+  (best-effort); `_http_put`/`_user_metadata_read` helpers; версия v1.8.
+- `scripts/migrate_description.py` — инструмент миграции: dry-run / backup-only / apply /
+  verify / restore; **неизменяемый** backup (0600 в 0700, без авто-перезаписи);
+  повторная проверка фактического состояния перед изменением; идемпотентный skip и
+  конфликты; безопасный restore только затронутых записей; итоговые счётчики и
+  ненулевой код при неполном результате.
+- `tests/test_template_*.py` — обновлены; добавлены INF-01/02/03-проверки
+  (backfill, отсутствие перезаписи, fail-closed не-объект metadata, verbatim строка).
+- `tests/test_migrate_description.py` — юнит-тесты инструмента (INF-03..07).
 
 ### vff-remnawave-auto (worktree `vff-remnawave-auto-naming`)
 - `inventory/group_vars/subscription/main.yml` — `profile_title` обоих squad с
@@ -62,13 +67,20 @@
 ## План миграции
 
 1. **dry-run**: `migrate_description.py --dry-run` — классификация и отчёт, без изменений.
-2. **backup-only**: `--backup-only --backup ./backup.json` — закрытая копия (0600)
-   `{id, username, old_description, old_metadata}` для всех SHM/other-строк.
+2. **backup-only**: `--backup-only --backup ./backup.json` — неизменяемая копия (0600 в 0700)
+   `{id, username, classification, old_description, old_metadata}` для SHM/other-строк;
+   повторный запуск с тем же путём отклоняется.
 3. **apply**: `--apply --backup ./backup.json` — для каждой SHM-строки:
-   read existing metadata → merge `shm_service_info` → `PUT metadata` → verify GET →
-   `PATCH description=null`. Verify-фейл не очищает description.
-4. **verify**: inventory description — только пусто (29) + 5 «прочих»; `user_meta` заполнен.
-5. **restore** (откат): `--restore ./backup.json`.
+   повторно читает `description`+`metadata` и сверяет с backup → merge `shm_service_info`
+   (исходная строка) → `PUT metadata` → verify GET (полное соответствие) →
+   `PATCH description=null` → verify GET описания. Изменение/конфликт — пропуск с
+   регистрацией; verify-фейл не очищает description; уже мигрированные — skip.
+4. **verify**: `--verify --backup ./backup.json` — read-only: description очищен, metadata
+   соответствует, пять «прочих» неизменны; счётчики processed/skipped/conflict/error/missing;
+   ненулевой код при любой ошибке.
+5. **restore** (откат): `--restore ./backup.json` — только затронутые SHM-строки; только при
+   соответствии текущего состояния результату миграции; исходное отсутствие metadata
+   восстанавливается как `{}`.
 
 Пять «прочих» строк инструмент не трогает автоматически.
 

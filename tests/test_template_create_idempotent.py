@@ -107,6 +107,7 @@ class State:
         self.payloads: List[Any] = []
         self.storage: Dict[str, Any] = {}
         self.metadata: Dict[str, Any] = {}
+        self.metadata_raw: Optional[bytes] = None
         self.post_mode = "create"
         self.lookup_mode = "store"
         self.lookup_status = 200
@@ -123,6 +124,7 @@ class State:
             self.payloads.clear()
             self.storage.clear()
             self.metadata.clear()
+            self.metadata_raw = None
             self.post_mode = "create"
             self.lookup_mode = "store"
             self.lookup_status = 200
@@ -405,8 +407,12 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path.startswith("/api/metadata/user/"):
             with STATE.lock:
                 meta = STATE.metadata.get(parsed.path)
+                raw = STATE.metadata_raw
+            if raw is not None:
+                self._reply(200, raw)
+                return
             if meta is None:
-                self._reply(404, _dumps({"message": "Metadata not found"}))
+                self._reply(404, _dumps({"errorCode": "A226", "message": "Metadata not found"}))
                 return
             self._reply(200, _dumps({"response": {"metadata": meta}}))
             return
@@ -638,11 +644,7 @@ class CreateIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
         self.assertEqual(
             meta,
             {
-                "shm_service_info": {
-                    "login": "alice",
-                    "name": "Alice Example",
-                    "telegram": "alice_tg",
-                }
+                "shm_service_info": "SHM: login=alice, name=Alice Example, url=https://t.me/alice_tg"
             },
         )
 
@@ -674,8 +676,10 @@ class CreateIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
         self.assertIsNotNone(user)
         meta = STATE.snapshot_metadata().get(f"/api/metadata/user/{user['id']}")
         self.assertIsNotNone(meta)
-        self.assertEqual(meta["shm_service_info"]["login"], hostile)
-        self.assertEqual(meta["shm_service_info"]["name"], hostile)
+        self.assertEqual(
+            meta["shm_service_info"],
+            f"SHM: login={hostile}, name={hostile}, url=https://t.me/{hostile}",
+        )
 
     def test_rerun_after_create_does_not_touch_the_panel_user(self) -> None:
         first = self._run()
@@ -709,6 +713,44 @@ class CreateIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
         self.assertEqual(result["users"][USERNAME], before)
         self.assertEqual(result["storage"][STORAGE_PATH], _expected_subscription(before))
         self.assertNotIn("2026-12-31", json.dumps(result["storage"]))
+
+    def test_rerun_backfills_missing_shm_service_info(self) -> None:
+        # Пользователь существует, metadata отсутствует: CREATE в ветке
+        # «уже существует» должен записать shm_service_info (INF-01).
+        STATE.seed(_stable_user())
+        result = self._run()
+        self.assertEqual(result["code"], 0, result["stderr"])
+        meta = STATE.snapshot_metadata().get("/api/metadata/user/6819")
+        self.assertIsNotNone(meta)
+        self.assertEqual(
+            meta["shm_service_info"],
+            "SHM: login=alice, name=Alice Example, url=https://t.me/alice_tg",
+        )
+
+    def test_rerun_does_not_overwrite_existing_shm_service_info(self) -> None:
+        # Существующий shm_service_info не перезаписывается (INF-01/INF-03).
+        STATE.seed(_stable_user())
+        with STATE.lock:
+            STATE.metadata["/api/metadata/user/6819"] = {
+                "shm_service_info": "SHM: login=old, name=Old Name, url=https://t.me/old"
+            }
+        result = self._run()
+        self.assertEqual(result["code"], 0, result["stderr"])
+        meta = STATE.snapshot_metadata().get("/api/metadata/user/6819")
+        self.assertEqual(
+            meta["shm_service_info"],
+            "SHM: login=old, name=Old Name, url=https://t.me/old",
+        )
+
+    def test_metadata_non_object_fails_closed(self) -> None:
+        # metadata не-объект (строка) — fail-closed: CREATE завершается ошибкой,
+        # существующий пользователь не изменяется (INF-02).
+        STATE.seed(_stable_user())
+        with STATE.lock:
+            STATE.metadata_raw = _dumps({"response": {"metadata": "not-an-object"}})
+        result = self._run()
+        self.assertNotEqual(result["code"], 0)
+        self.assertIn("malformed response", result["stderr"])
 
     def test_lookup_404_then_a019_adopts_without_applying_the_payload(self) -> None:
         """Parallel CREATE: both lookups see absence, one POST wins, the other gets A019."""

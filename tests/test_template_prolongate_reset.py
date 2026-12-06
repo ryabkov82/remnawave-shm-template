@@ -40,6 +40,14 @@ _http_get() {
     printf '%s' '{"response":{"externalSquads":[{"name":"VPN-for-Friends","uuid":"11111111-1111-1111-1111-111111111111"}]}}'
     return 0
   fi
+  if [[ "${p}" == /api/metadata/user/* ]]; then
+    if [[ -n "${META_FILE:-}" && -f "${META_FILE}" ]]; then
+      cat "${META_FILE}"
+    else
+      printf '%s' '{"errorCode":"A226","message":"Metadata not found"}'
+    fi
+    return 0
+  fi
   echo "unexpected GET ${p}" >&2
   return 1
 }
@@ -80,6 +88,27 @@ _http_patch() {
   done
   printf '%s' "${body}" > "${PATCH_BODY}"
   printf '%s' '{"response":{"ok":true}}'
+}
+
+_http_put() {
+  local p="$1"
+  shift
+  echo "PUT ${p}" >> "${CALL_LOG}"
+  local body=""
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--data" ]]; then
+      body="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  if [[ -n "${META_FILE:-}" ]]; then
+    printf '%s' '{"response":' > "${META_FILE}"
+    printf '%s' "${body}" >> "${META_FILE}"
+    printf '%s' '}' >> "${META_FILE}"
+  fi
+  printf '%s' '{"response":{"metadata":{}}}'
 }
 
 _http_delete() {
@@ -196,6 +225,7 @@ def _run_event(
         call_log = os.path.join(tmp, "calls.log")
         reset_log = os.path.join(tmp, "resets.log")
         patch_body = os.path.join(tmp, "patch.json")
+        meta_file = os.path.join(tmp, "meta.json")
         Path(script).write_text(rendered, encoding="utf-8")
         Path(call_log).write_text("", encoding="utf-8")
         Path(reset_log).write_text("", encoding="utf-8")
@@ -203,6 +233,7 @@ def _run_event(
         env["CALL_LOG"] = call_log
         env["RESET_LOG"] = reset_log
         env["PATCH_BODY"] = patch_body
+        env["META_FILE"] = meta_file
         proc = subprocess.run(
             ["bash", script],
             check=False,

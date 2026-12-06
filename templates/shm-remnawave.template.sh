@@ -25,10 +25,12 @@
 #
 # Subscription naming: CREATE no longer writes the legacy "SHM: login=..."
 # description. The panel profile-title uses the DESCRIPTION variable, so description
-# must stay null for customers without a custom name. The SHM service info
-# (login, name, telegram) is stored in user_meta.metadata under the
-# shm_service_info key, merged without overwriting existing metadata. REMOVE
-# deletes the SHM storage key vpnbot_name_<us.id> (best-effort, absence is ok).
+# must stay null for customers without a custom name. The original SHM service
+# info string ("SHM: login=..., name=..., url=...") is stored verbatim in
+# user_meta.metadata under the shm_service_info key (merged without overwriting
+# existing metadata; absent shm_service_info is backfilled on re-CREATE, an
+# existing one is never overwritten). REMOVE deletes the SHM storage key
+# vpnbot_name_<us.id> (best-effort, absence is ok).
 #
 # REMOVE is idempotent. GET /api/users/by-username HTTP 404 means the panel
 # user is already gone, so the event succeeds. Transport errors, HTTP 5xx,
@@ -830,45 +832,55 @@ _post_new_user() {
   _fail_create_response "${http_code}" "${body_file}"
 }
 
-# Save SHM service info into user_meta.metadata (structured form of the legacy
-# "SHM: login=..., name=..., url=..." description). Only called for a newly
-# created user; existing metadata is preserved by merging keys. description
-# stays null — the panel profile-title uses DESCRIPTION which must be empty
-# for customers without a custom subscription name.
+# Читает user_meta.metadata пользователя. Возвращает "{}" при отсутствии
+# (Remnawave 3.4.8: HTTP 404, errorCode A226). Fail-closed: транспортная ошибка,
+# некорректный JSON и metadata не-объект — фатальная ошибка (не трактуются как
+# пустой объект).
+_user_metadata_read() {
+  local user_id="$1" body metadata
+  _require_user_id "${user_id}"
+  body="$(_http_get "/api/metadata/user/${user_id}")" || {
+    fail "Metadata read failed for ${USERNAME}"
+  }
+  # Отсутствие metadata — допустимо (404 A226 или пустое тело).
+  if [[ -z "${body}" ]] || jq -e '.errorCode == "A226"' <<<"${body}" >/dev/null 2>&1; then
+    printf '%s' "{}"
+    return 0
+  fi
+  metadata="$(jq -e -c 'if (.response.metadata | type) == "object" then .response.metadata else error("metadata is not an object") end' <<<"${body}")" || {
+    fail "Metadata read failed for ${USERNAME}: malformed response"
+  }
+  printf '%s' "${metadata}"
+}
+
+# Сохраняет служебную информацию SHM в user_meta.metadata.shm_service_info.
+# Значение — ровно исходная строка "SHM: login=..., name=..., url=...".
+# Идемпотентно: существующий shm_service_info не перезаписывается (в т.ч. при
+# повторном CREATE после частичного сбоя). Существующие ключи metadata
+# сохраняются. После записи результат подтверждается readback.
 _save_user_metadata() {
-  local user_id="$1" login_json name_json telegram_json meta_body body_file http_code curl_rc existing merged
+  local user_id="$1" login_json name_json telegram_json shm_info_json existing merged verify
   _require_user_id "${user_id}"
   login_json="$(_json_string_or_empty "${USER_LOGIN_JSON}")" || fail "user.login must be a JSON string"
   name_json="$(_json_string_or_empty "${USER_FULL_NAME_JSON}")" || fail "user.full_name must be a JSON string"
   telegram_json="$(_json_string_or_empty "${USER_TELEGRAM_LOGIN_JSON}")" || fail "user.settings.telegram.login must be a JSON string"
 
-  meta_body="$(jq -nc --argjson login "${login_json}" --argjson name "${name_json}" --argjson telegram "${telegram_json}" '{login: $login, name: $name, telegram: $telegram}')"
+  shm_info_json="$(jq -nc --argjson login "${login_json}" --argjson name "${name_json}" --argjson telegram "${telegram_json}" '"SHM: login=" + $login + ", name=" + $name + ", url=https://t.me/" + $telegram')"
 
-  body_file="$(mktemp)" || fail "Metadata save failed for ${USERNAME}: mktemp failed"
-  http_code="$(
-    curl -skS -o "${body_file}" -w "%{http_code}" \
-      -H "$(_auth_header)" \
-      "${PANEL_URL}/api/metadata/user/${user_id}"
-  )" && curl_rc=0 || curl_rc=$?
-  http_code="${http_code//$'\r'/}"
+  existing="$(_user_metadata_read "${user_id}")"
 
-  if [[ "${curl_rc}" -ne 0 || -z "${http_code}" || "${http_code}" == "000" ]]; then
-    rm -f "${body_file}"
-    fail "Metadata read failed for ${USERNAME}: curl exit ${curl_rc:-0}"
-  fi
-  if [[ "${http_code}" == "404" ]]; then
-    existing="{}"
-  elif [[ "${http_code}" == "200" ]]; then
-    existing="$(jq -c '.response.metadata // {}' "${body_file}" 2>/dev/null || echo "{}")"
-  else
-    rm -f "${body_file}"
-    fail "Metadata read failed for ${USERNAME}: HTTP ${http_code}"
+  # Уже существует — не перезаписываем.
+  if jq -e 'has("shm_service_info")' <<<"${existing}" >/dev/null 2>&1; then
+    return 0
   fi
 
-  # Существующие metadata не перезаписываются: сливаем только ключ shm_service_info.
-  merged="$(jq -c --argjson info "${meta_body}" '. + {shm_service_info: $info}' <<<"${existing}")"
+  merged="$(jq -c --argjson info "${shm_info_json}" '. + {shm_service_info: $info}' <<<"${existing}")"
   _http_put "/api/metadata/user/${user_id}" --data "{\"metadata\": ${merged}}" >/dev/null
-  rm -f "${body_file}"
+
+  verify="$(_user_metadata_read "${user_id}")"
+  if ! jq -e --argjson info "${shm_info_json}" '.shm_service_info == $info' <<<"${verify}" >/dev/null 2>&1; then
+    fail "Metadata save failed for ${USERNAME}: shm_service_info mismatch after write"
+  fi
   log "Saved SHM service info to user_meta for ${USERNAME} (id=${user_id})"
 }
 
@@ -969,6 +981,7 @@ case "${EVENT}" in
     set -e
     if [[ "${lookup_rc}" -eq 0 ]]; then
       log "User ${USERNAME} already exists (id=${REMNAWAVE_CREATE_USER_ID}); leaving UUID, subscription and access unchanged"
+      _save_user_metadata "${REMNAWAVE_CREATE_USER_ID}"
     elif [[ "${lookup_rc}" -eq 2 ]]; then
       _select_internal_squad_for_create
       log "Effective external squad: $(_effective_external_squad_name)"
