@@ -333,6 +333,32 @@ class TestMigrationFlow(unittest.TestCase):
         counters = mod.restore(self._rw(), [row])
         self.assertEqual(counters.missing, 1)
 
+    def test_restore_absence_becomes_empty_and_second_restore_skips(self) -> None:
+        # final #2: исходное отсутствие metadata (None) восстанавливается как {};
+        # повторный restore той же записи успешен (skip) без PUT/PATCH.
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
+        self._seed(7, "us_7", None)  # полностью мигрирована: description пуст
+        with STATE.lock:
+            STATE.metadata[7] = {"shm_service_info": desc}
+        row = self._shm_row(7, "us_7", desc, old_metadata=None)
+
+        rw = self._rw()
+        counters = mod.restore(rw, [row])
+        self.assertTrue(counters.ok())
+        self.assertEqual(counters.processed, 1)
+        with STATE.lock:
+            self.assertEqual(STATE.users[7]["description"], desc)
+            self.assertEqual(STATE.metadata[7], {})  # отсутствие -> {}
+
+        put_before = len(STATE.put_calls)
+        patch_before = len(STATE.patch_calls)
+        counters2 = mod.restore(rw, [row])
+        self.assertTrue(counters2.ok())
+        self.assertEqual(counters2.skipped, 1)
+        with STATE.lock:
+            self.assertEqual(len(STATE.put_calls), put_before)  # без PUT
+            self.assertEqual(len(STATE.patch_calls), patch_before)  # без PATCH
+
     def test_verify_full_inventory(self) -> None:
         # INF-07: проверка по полному списку, включая пользователей вне backup.
         desc = "SHM: login=@1, name=A, url=https://t.me/a"
@@ -376,6 +402,28 @@ class TestMigrationFlow(unittest.TestCase):
         counters = mod.verify(self._rw(), backup)
         self.assertEqual(counters.error, 1)
 
+    def test_verify_other_not_in_allowlist_is_error(self) -> None:
+        # final #3: разрешённые нестандартные description — только пять username;
+        # прочие other-записи из backup не разрешаются автоматически.
+        self._seed(12, "some_other_user", "Custom description")
+        backup = [{"id": 12, "username": "some_other_user", "classification": "other",
+                   "old_description": "Custom description", "old_metadata": None}]
+        counters = mod.verify(self._rw(), backup)
+        self.assertEqual(counters.error, 1)
+
+    def test_verify_missing_record_from_inventory(self) -> None:
+        # final #3: запись из backup, исчезнувшая из актуального списка, — missing.
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
+        self._seed(7, "us_7", None)
+        with STATE.lock:
+            STATE.metadata[7] = {"shm_service_info": desc}
+        backup = [
+            self._shm_row(7, "us_7", desc),
+            self._shm_row(99, "us_99", "SHM: login=@99, name=X, url=https://t.me/x"),
+        ]
+        counters = mod.verify(self._rw(), backup)
+        self.assertEqual(counters.missing, 1)  # us_99 отсутствует в инвентаризации
+
 
 class TestBackupImmutability(unittest.TestCase):
     def test_backup_refuses_overwrite_and_modes(self) -> None:
@@ -400,6 +448,24 @@ class TestBackupImmutability(unittest.TestCase):
             path = os.path.join(existing, "backup.json")
             mod.write_backup(path, [])
             self.assertEqual(stat.S_IMODE(os.stat(existing).st_mode), 0o755)
+
+    def test_backup_rejects_non_private_dedicated_directory(self) -> None:
+        # final #1: выделенный каталог (путь по умолчанию) должен быть закрыт (0700);
+        # открытый выделенный каталог — ошибка.
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get("XDG_STATE_HOME")
+            os.environ["XDG_STATE_HOME"] = tmp
+            try:
+                dedicated = os.path.join(tmp, "vff-description-migration")
+                os.makedirs(dedicated, mode=0o755)
+                os.chmod(dedicated, 0o755)
+                with self.assertRaises(mod.MigrationError):
+                    mod.write_backup(mod.default_backup_path(), [])
+            finally:
+                if old is None:
+                    os.environ.pop("XDG_STATE_HOME", None)
+                else:
+                    os.environ["XDG_STATE_HOME"] = old
 
 
 if __name__ == "__main__":

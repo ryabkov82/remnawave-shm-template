@@ -30,7 +30,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -39,6 +41,15 @@ from typing import Any, Dict, List, Optional, Tuple
 SHM_PREFIX = "SHM:"
 A226_NOT_FOUND = "A226"
 PAGE_SIZE = 1000  # Remnawave list size max is 1000
+
+# Пять согласованных тестовых пользователей с нестандартным description.
+ALLOWED_OTHER_USERNAMES = {
+    "hy2-test-a",
+    "hy2-test-b",
+    "vff_s02_test",
+    "vff-s03-happ-test",
+    "vff_split_test",
+}
 
 
 class MigrationError(RuntimeError):
@@ -95,7 +106,13 @@ class Remnawave:
             page = response.get("users") or []
             total = response.get("total")
             for u in page:
+                # Обязательные поля записи списка пользователей.
                 uid = u.get("id")
+                uname = u.get("username")
+                if not isinstance(uid, int) or not isinstance(uname, str):
+                    raise MigrationError(f"list users: invalid record {u!r}")
+                if "description" not in u:
+                    raise MigrationError(f"list users: description field missing for {uid}")
                 if uid in seen:
                     raise MigrationError(f"list users: duplicate id {uid}")
                 seen.add(uid)
@@ -201,17 +218,31 @@ def load_backup(path: str) -> List[Dict[str, Any]]:
 
 def write_backup(path: str, rows: List[Dict[str, Any]]) -> None:
     directory = os.path.dirname(os.path.abspath(path))
-    # Выделенный закрытый каталог создаётся только если его ещё нет; права
-    # произвольного существующего родительского каталога не изменяются.
+    # Выделенный закрытый каталог создаётся только если его ещё нет (0700);
+    # права произвольного существующего родительского каталога не изменяются.
     if not os.path.isdir(directory):
         os.makedirs(directory, mode=0o700)
+    # Закрытые права проверяются только для выделенного каталога (путь по
+    # умолчанию). Права произвольных каталогов не проверяются и не меняются.
+    if os.path.abspath(path) == os.path.abspath(default_backup_path()):
+        dirmode = stat.S_IMODE(os.stat(directory).st_mode)
+        if dirmode & 0o077:
+            raise MigrationError(f"dedicated backup directory {directory} is not private (mode {dirmode:o})")
     if os.path.exists(path):
         raise MigrationError(f"backup already exists: {path} (refusing to overwrite)")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(rows, fh, ensure_ascii=False, indent=2)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+
+    # Безопасное создание сразу с правами 0600 (mkstemp) и атомарная публикация
+    # через os.link без возможности перезаписи существующего файла (TOCTOU-safe).
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".backup.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(rows, fh, ensure_ascii=False, indent=2)
+        os.link(tmp, path)  # FileExistsError, если path уже существует
+    except FileExistsError:
+        raise MigrationError(f"backup already exists: {path} (refusing to overwrite)")
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     os.chmod(path, 0o600)
 
 
@@ -283,7 +314,7 @@ def apply_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
         # Частичное выполнение: metadata записан, description ещё нет.
         rw.patch_description(user_id, None)
         after = rw.get_user(user_id)
-        if after is None or classify(after.get("description")) != "empty":
+        if after is None or after.get("username") != row["username"] or classify(after.get("description")) != "empty":
             counters.error += 1
             print(f"  ERROR id={user_id}: description not cleared")
             return
@@ -305,7 +336,7 @@ def apply_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
         return
     rw.patch_description(user_id, None)
     after = rw.get_user(user_id)
-    if after is None or classify(after.get("description")) != "empty":
+    if after is None or after.get("username") != row["username"] or classify(after.get("description")) != "empty":
         counters.error += 1
         print(f"  ERROR id={user_id}: description not cleared")
         return
@@ -342,9 +373,11 @@ def restore_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
     description = user.get("description")
     metadata = rw.get_metadata(user_id)
 
-    # Четыре состояния.
-    if description == row["old_description"] and metadata == row["old_metadata"]:
-        # исходная / уже восстановленная — skip
+    # Исходное / уже восстановленное состояние — skip. Исходное отсутствие
+    # metadata (None), восстановленное как {}, тоже считается восстановленным.
+    if description == row["old_description"] and (
+        metadata == row["old_metadata"] or metadata == original_metadata
+    ):
         counters.skipped += 1
         return
     if description == row["old_description"] and metadata == expected:
@@ -362,7 +395,7 @@ def restore_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
         # полностью мигрирована — восстановить description, затем metadata
         rw.patch_description(user_id, row["old_description"])
         after = rw.get_user(user_id)
-        if after is None or after.get("description") != row["old_description"]:
+        if after is None or after.get("username") != row["username"] or after.get("description") != row["old_description"]:
             counters.error += 1
             print(f"  ERROR id={user_id}: description restore verify failed")
             return
@@ -397,9 +430,11 @@ def verify(rw: Remnawave, backup: List[Dict[str, Any]]) -> Counters:
     other_by_id = {r["id"]: r for r in backup if r["classification"] == "other"}
 
     users = rw.list_users()
+    seen_ids = set()
     for u in users:
         user_id = u["id"]
         counters.total += 1
+        seen_ids.add(user_id)
         description = u.get("description")
         cls = classify(description)
 
@@ -409,6 +444,10 @@ def verify(rw: Remnawave, backup: List[Dict[str, Any]]) -> Counters:
             if user is None:
                 counters.missing += 1
                 print(f"  MISSING id={user_id} us={row['username']}")
+                continue
+            if user.get("username") != row["username"]:
+                counters.error += 1
+                print(f"  ERROR id={user_id}: username mismatch vs backup")
                 continue
             if classify(user.get("description")) != "empty":
                 counters.error += 1
@@ -423,6 +462,11 @@ def verify(rw: Remnawave, backup: List[Dict[str, Any]]) -> Counters:
             counters.processed += 1
         elif user_id in other_by_id:
             row = other_by_id[user_id]
+            # Разрешённые нестандартные — только пять согласованных username.
+            if row["username"] not in ALLOWED_OTHER_USERNAMES:
+                counters.error += 1
+                print(f"  ERROR id={user_id}: non-standard description not in allowlist")
+                continue
             if description != row["old_description"]:
                 counters.error += 1
                 print(f"  ERROR id={user_id}: 'other' description changed")
@@ -439,11 +483,18 @@ def verify(rw: Remnawave, backup: List[Dict[str, Any]]) -> Counters:
                 counters.error += 1
                 print(f"  ERROR id={user_id}: unexpected SHM description outside backup")
                 continue
-            if cls == "other":
+            if cls == "other" and u.get("username") not in ALLOWED_OTHER_USERNAMES:
                 counters.error += 1
                 print(f"  ERROR id={user_id}: unknown non-standard description")
                 continue
             counters.processed += 1
+
+    # Записи backup, исчезнувшие из актуального списка пользователей.
+    for rid in backup_by_id:
+        if rid not in seen_ids:
+            row = backup_by_id[rid]
+            counters.missing += 1
+            print(f"  MISSING id={rid} us={row['username']} (absent from inventory)")
 
     return counters
 

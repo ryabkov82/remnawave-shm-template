@@ -44,10 +44,11 @@
   чтение metadata; readback после записи); REMOVE: удаление `vpnbot_name_<us.id>`
   (best-effort); `_http_put`/`_user_metadata_read` helpers; версия v1.8.
 - `scripts/migrate_description.py` — инструмент миграции: dry-run / backup-only / apply /
-  verify / restore; **неизменяемый** backup (0600 в 0700, без авто-перезаписи);
-  повторная проверка фактического состояния перед изменением; идемпотентный skip и
-  конфликты; безопасный restore только затронутых записей; итоговые счётчики и
-  ненулевой код при неполном результате.
+  verify / restore; **неизменяемый** backup (mkstemp 0600, атомарная публикация через
+  `os.link` без перезаписи, выделенный закрытый каталог 0700 **вне Git** — по умолчанию
+  `~/.local/state/vff-description-migration/backup.json`); повторная проверка фактического
+  состояния перед изменением; идемпотентный skip и конфликты; безопасный restore только
+  затронутых записей; итоговые счётчики и ненулевой код при неполном результате.
 - `tests/test_template_*.py` — обновлены; добавлены INF-01/02/03-проверки
   (backfill, отсутствие перезаписи, fail-closed не-объект metadata, verbatim строка).
 - `tests/test_migrate_description.py` — юнит-тесты инструмента (INF-03..07).
@@ -60,30 +61,40 @@
 
 ## Результаты тестирования
 
-- remnawave-shm-template: **276 тестов OK** (bash -n, python unittest; вкл. новые metadata-тесты).
+- remnawave-shm-template: **300 тестов OK** (bash -n, python unittest; вкл. новые metadata-тесты).
 - vff-remnawave-auto: **59 тестов OK** (test_subpage_branding).
 - Jinja2-рендер инвентаря: точные ожидаемые значения подтверждены.
 
 ## План миграции
 
 1. **dry-run**: `migrate_description.py --dry-run` — классификация и отчёт, без изменений.
-2. **backup-only**: `--backup-only --backup ./backup.json` — неизменяемая копия (0600 в 0700)
+2. **backup-only**: `--backup-only` — неизменяемая копия (mkstemp 0600, без перезаписи)
    `{id, username, classification, old_description, old_metadata}` для SHM/other-строк;
-   повторный запуск с тем же путём отклоняется.
+   по умолчанию пишется в выделенный закрытый каталог 0700 **вне Git**
+   (`~/.local/state/vff-description-migration/backup.json`); повторный запуск с тем же путём отклоняется.
 3. **apply**: `--apply --backup ./backup.json` — для каждой SHM-строки:
    повторно читает `description`+`metadata` и сверяет с backup → merge `shm_service_info`
    (исходная строка) → `PUT metadata` → verify GET (полное соответствие) →
    `PATCH description=null` → verify GET описания. Изменение/конфликт — пропуск с
    регистрацией; verify-фейл не очищает description; уже мигрированные — skip.
 4. **verify**: `--verify --backup ./backup.json` — read-only по **полному** списку
-   пользователей: у SHM-строк description очищен и metadata соответствует; пять «прочих»
-   неизменны; вне backup не допускаются служебные SHM-description и неизвестные
-   нестандартные description; счётчики processed/skipped/conflict/error/missing; ненулевой
-   код при любой ошибке или неподтверждённой операции.
+   пользователей: у SHM-строк description очищен и metadata соответствует; нестандартные
+   description разрешены только пяти согласованным username (`hy2-test-a`, `hy2-test-b`,
+   `vff_s02_test`, `vff-s03-happ-test`, `vff_split_test`) и остаются неизменными; вне backup
+   не допускаются служебные SHM-description и неизвестные нестандартные description;
+   идентичность записей сверяется с backup, исчезнувшие записи учитываются в missing;
+   счётчики processed/skipped/conflict/error/missing; ненулевой код при любой ошибке или
+   неподтверждённой операции.
 5. **restore** (откат): `--restore ./backup.json` — только затронутые SHM-строки; четыре
    состояния (исходная/частичная/полная/восстановленная) обрабатываются раздельно;
    неожиданные состояния — conflict; исходное отсутствие metadata восстанавливается как `{}`
-   (у API user_meta нет DELETE); restore — только в миграционном окне до открытия функции клиентам.
+   (у API user_meta нет DELETE).
+
+   **До открытия функции клиентам** (миграционное окно): массовый `--restore` разрешён —
+   восстанавливает legacy-description и metadata из backup.
+
+   **После открытия функции клиентам**: массовый `--restore` legacy-description **запрещён**
+   (перезаписал бы пользовательские имена); выполняется только точечно, по согласованию.
 
 Пять «прочих» строк инструмент не трогает автоматически (ни migrate, ни restore).
 
@@ -98,8 +109,13 @@
 5. Включение feature flags vpnbot: VFF, затем FC.
 6. Приёмочные проверки кабинетов + обновление подписки без повторного импорта.
 
-Откат (обратный порядок): выключение флагов → откат Ansible (прежний profile_title) →
-`--restore` (восстановление description/metadata из backup) → при необходимости откат шаблона.
+Откат **до открытия функции клиентам** (обратный порядок): выключение флагов → откат
+Ansible (прежний profile_title) → `--restore` (восстановление description/metadata из backup)
+→ при необходимости откат шаблона.
+
+Откат **после открытия функции клиентам**: массовый `--restore` legacy-description запрещён —
+выключение флагов и откат Ansible не трогают уже присвоенные пользовательские имена;
+восстановление описаний выполняется точечно и по отдельному согласованию.
 
 ## Риски
 

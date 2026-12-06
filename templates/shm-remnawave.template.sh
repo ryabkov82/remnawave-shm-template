@@ -871,13 +871,16 @@ _user_metadata_read() {
   printf '%s' "${metadata}"
 }
 
-# Читает description пользователя (GET /api/users/{id}). Возвращает "" для
-# null/пустого значения и строку для строкового значения. Fail-closed: проверяет
-# id, username, присутствие поля description и допустимый тип его значения.
+# Читает description пользователя (GET /api/users/{id}) и записывает его как
+# JSON-строку (jq -c, без -r) в файл, чтобы сохранить исходную строку без потерь
+# (включая завершающие переводы строк). Печатает путь к файлу. Fail-closed:
+# проверяет id, username, присутствие поля description и допустимый тип его
+# значения. Отсутствующее поле не считается null — это ошибка.
 _user_description_read() {
-  local user_id="$1" body_file http_code curl_rc description
+  local user_id="$1" body_file desc_file http_code curl_rc
   _require_user_id "${user_id}"
   body_file="$(mktemp)" || fail "User read failed: mktemp failed"
+  desc_file="$(mktemp)" || fail "User read failed: mktemp failed"
   http_code="$(
     curl -skS -o "${body_file}" -w "%{http_code}" \
       -H "$(_auth_header)" \
@@ -885,26 +888,26 @@ _user_description_read() {
   )" && curl_rc=0 || curl_rc=$?
   http_code="${http_code//$'\r'/}"
   if [[ "${curl_rc}" -ne 0 || -z "${http_code}" || "${http_code}" == "000" ]]; then
-    rm -f "${body_file}"
+    rm -f "${body_file}" "${desc_file}"
     fail "User read failed for ${USERNAME}: curl exit ${curl_rc:-0}"
   fi
   if [[ "${http_code}" != "200" ]]; then
-    rm -f "${body_file}"
+    rm -f "${body_file}" "${desc_file}"
     fail "User read failed for ${USERNAME}: HTTP ${http_code}"
   fi
-  description="$(jq -e -r --argjson id "${user_id}" --arg uname "${USERNAME}" '
+  jq -e -c --argjson id "${user_id}" --arg uname "${USERNAME}" '
     if (.response.id != $id) then error("id mismatch")
     elif (.response.username != $uname) then error("username mismatch")
     elif (.response | has("description") | not) then error("description field missing")
     elif ((.response.description | type) != "string" and .response.description != null) then error("description invalid type")
     else (.response.description // "")
     end
-  ' "${body_file}" 2>/dev/null)" || {
-    rm -f "${body_file}"
+  ' "${body_file}" > "${desc_file}" 2>/dev/null || {
+    rm -f "${body_file}" "${desc_file}"
     fail "User read failed for ${USERNAME}: malformed response"
   }
   rm -f "${body_file}"
-  printf '%s' "${description}"
+  printf '%s' "${desc_file}"
 }
 
 # Сохраняет служебную информацию SHM в user_meta.metadata.shm_service_info.
@@ -915,25 +918,28 @@ _user_description_read() {
 # Идемпотентно: существующий shm_service_info не перезаписывается. После записи
 # проверяется ПОЛНЫЙ объект metadata (readback).
 _save_user_metadata() {
-  local user_id="$1" login_json name_json telegram_json shm_info_json description existing merged verify
+  local user_id="$1" login_json name_json telegram_json shm_info_json desc_file existing merged verify
   _require_user_id "${user_id}"
 
-  description="$(_user_description_read "${user_id}")"
-  if [[ -n "${description}" ]]; then
-    if [[ "${description}" == SHM:* ]]; then
-      # Сохраняем исходную строку verbatim (INF-03).
-      shm_info_json="$(jq -nc --arg d "${description}" '$d')"
-    else
-      # Пользовательское (custom) описание — не трогаем.
-      log "Skip metadata for ${USERNAME}: non-SHM description present"
-      return 0
-    fi
-  else
+  desc_file="$(_user_description_read "${user_id}")"
+
+  # Пустое описание (null/"") — новый пользователь: строка формируется из переменных.
+  if jq -e 'length == 0' "${desc_file}" >/dev/null 2>&1; then
     login_json="$(_json_string_or_empty "${USER_LOGIN_JSON}")" || fail "user.login must be a JSON string"
     name_json="$(_json_string_or_empty "${USER_FULL_NAME_JSON}")" || fail "user.full_name must be a JSON string"
     telegram_json="$(_json_string_or_empty "${USER_TELEGRAM_LOGIN_JSON}")" || fail "user.settings.telegram.login must be a JSON string"
     shm_info_json="$(jq -nc --argjson login "${login_json}" --argjson name "${name_json}" --argjson telegram "${telegram_json}" '"SHM: login=" + $login + ", name=" + $name + ", url=https://t.me/" + $telegram')"
+  elif jq -e 'startswith("SHM:")' "${desc_file}" >/dev/null 2>&1; then
+    # Существующее SHM-description: сохраняем исходную строку без потерь
+    # (INF-03, включая завершающие переводы строк).
+    shm_info_json="$(jq -c . "${desc_file}")"
+  else
+    # Пользовательское (custom) описание — не трогаем.
+    rm -f "${desc_file}"
+    log "Skip metadata for ${USERNAME}: non-SHM description present"
+    return 0
   fi
+  rm -f "${desc_file}"
 
   existing="$(_user_metadata_read "${user_id}")"
 
@@ -945,9 +951,10 @@ _save_user_metadata() {
   merged="$(jq -c --argjson info "${shm_info_json}" '. + {shm_service_info: $info}' <<<"${existing}")"
   _http_put "/api/metadata/user/${user_id}" --data "{\"metadata\": ${merged}}" >/dev/null
 
-  # INF-02: проверяем полный объект metadata после записи.
+  # INF-02: проверяем ПОЛНЫЙ объект metadata после записи (структурно, независимо
+  # от порядка ключей).
   verify="$(_user_metadata_read "${user_id}")"
-  if [[ "${verify}" != "${merged}" ]]; then
+  if ! jq -n -e --argjson a "${merged}" --argjson b "${verify}" '$a == $b' >/dev/null 2>&1; then
     fail "Metadata save failed for ${USERNAME}: metadata mismatch after write"
   fi
   log "Saved SHM service info to user_meta for ${USERNAME} (id=${user_id})"
