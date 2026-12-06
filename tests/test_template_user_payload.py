@@ -40,7 +40,7 @@ COMMAND_TEXT = "$(touch /tmp/SHOULD_NOT_EXIST)"
 
 
 # CREATE no longer writes the legacy "SHM: ..." description. The panel
-# profile-title uses DESCRIPTION, so a new user's description is null.
+# profile-title uses DESCRIPTION, so a new user's description is empty.
 # Service info moves to user_meta.metadata (verified in the create idempotent
 # tests against a mock panel).
 
@@ -152,7 +152,7 @@ def _expected_payload(
         "trafficLimitBytes": traffic_limit_bytes,
         "trafficLimitStrategy": traffic_limit_strategy,
         "expireAt": EXPIRE_ISO,
-        "description": None,
+        "description": "",
         "tag": None,
         "telegramId": None,
         "email": None,
@@ -188,10 +188,10 @@ class TemplateUserPayloadTests(unittest.TestCase):
             payload = json.loads(out)
         except json.JSONDecodeError as exc:
             self.fail(f"CREATE payload is not JSON: {exc}\nstdout={out!r}\nstderr={err!r}")
-        self.assertIsNone(payload["description"])
+        self.assertEqual(payload["description"], "")
         return payload
 
-    def test_create_description_is_null_for_all_user_text(self) -> None:
+    def test_create_description_is_empty_for_all_user_text(self) -> None:
         cases = (
             ("plain", "alice", "Alice Example", "alice_tg"),
             ("production_backtick_name", "deadlinebun", PRODUCTION_FULL_NAME, "deadlinebun"),

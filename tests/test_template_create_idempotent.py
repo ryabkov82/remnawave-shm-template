@@ -714,8 +714,8 @@ class CreateIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
         self.assertEqual(user["expireAt"], payload["expireAt"])
         self.assertEqual(user["activeInternalSquads"], [SQUAD_UUID])
         self.assertEqual(result["storage"][STORAGE_PATH], _expected_subscription(user))
-        # description не содержит служебной информации; service info в user_meta.
-        self.assertIsNone(payload["description"])
+        # description пуст (CreateUserBodyDto.description — string, не null); service info в user_meta.
+        self.assertEqual(payload["description"], "")
         meta = result["metadata"].get(f"/api/metadata/user/{user['id']}")
         self.assertIsNotNone(meta)
         self.assertEqual(

@@ -1299,7 +1299,7 @@ _build_create_payload() {
       trafficLimitBytes: $trafficLimitBytes,
       trafficLimitStrategy: $trafficLimitStrategy,
       expireAt: $expireAt,
-      description: null,
+      description: "",
       tag: null,
       telegramId: null,
       email: null
