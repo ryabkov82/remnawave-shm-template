@@ -7,35 +7,22 @@ The SHM CREATE template used to write ``SHM: login=<login>, name=<name>,
 url=https://t.me/<tg>`` into ``users.description``. Subscription naming
 repurposes ``description`` as the per-user VPN profile suffix, so the legacy
 content must move to ``user_meta.metadata.shm_service_info`` **verbatim** (the
-full original string, not parsed fields) before the dynamic
-``profile_title: ...{{DESCRIPTION}}`` is enabled.
+full original string) before the dynamic ``profile_title: ...{{DESCRIPTION}}``
+is enabled.
 
 Safety
 ------
-* Read-only by default (``--dry-run``). ``--apply`` performs the migration.
-* The initial backup is immutable: it is created once with mode 0600 inside a
-  0700 directory and is never overwritten automatically. ``--apply`` and
-  ``--restore`` refuse to create a new backup if one already exists at the
-  given path (use an explicit new path).
-* Before changing a user, its current ``description`` and ``metadata`` are
-  re-read and compared with the backup baseline; any unexpected change is a
-  conflict and the user is left untouched.
-* Already-migrated users are skipped idempotently. The five ``other``
-  (test/rollout) descriptions are never touched.
-* ``--restore`` only touches users that the migration actually changed, and
-  only when their current state matches the migration result (no overwriting of
-  newer data).
-
-Usage
------
-    export REMNAWAVE_URL=https://remna.vpn-for-friends.com
-    export REMNAWAVE_TOKEN=...
-
-    python3 migrate_description.py --dry-run          # report only
-    python3 migrate_description.py --backup ./backup.json --backup-only
-    python3 migrate_description.py --apply --backup ./backup.json
-    python3 migrate_description.py --verify --backup ./backup.json
-    python3 migrate_description.py --restore ./backup.json
+* Read-only by default. ``--apply`` performs the migration; ``--verify`` checks
+  the result without writing; ``--restore`` rolls back within the migration
+  window (before the feature is opened to customers).
+* The initial backup is immutable: created once, mode 0600, in a dedicated
+  0700 directory outside the Git repository; it is never overwritten.
+* Absence of metadata is recognised **only** as HTTP 404 with errorCode A226.
+  Empty bodies, unexpected statuses, other 404s, invalid JSON and unexpected
+  structures are fatal.
+* Before changing a user, its current description and metadata are re-read and
+  compared with the backup baseline; conflicts are registered, not overwritten.
+* The five ``other`` (test/rollout) descriptions are never touched.
 """
 
 from __future__ import annotations
@@ -46,12 +33,12 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 SHM_PREFIX = "SHM:"
 A226_NOT_FOUND = "A226"
-PAGE_SIZE = 1000  # Remnawave list limit max is 1000
+PAGE_SIZE = 1000  # Remnawave list size max is 1000
 
 
 class MigrationError(RuntimeError):
@@ -66,15 +53,6 @@ class Counters:
     conflict: int = 0
     error: int = 0
     missing: int = 0
-
-    def merge(self, other: "Counters") -> "Counters":
-        self.total += other.total
-        self.processed += other.processed
-        self.skipped += other.skipped
-        self.conflict += other.conflict
-        self.error += other.error
-        self.missing += other.missing
-        return self
 
     def ok(self) -> bool:
         return self.conflict == 0 and self.error == 0 and self.missing == 0
@@ -106,6 +84,7 @@ class Remnawave:
 
     def list_users(self) -> List[Dict[str, Any]]:
         users: List[Dict[str, Any]] = []
+        seen: set = set()
         start = 0
         total: Optional[int] = None
         while True:
@@ -115,7 +94,12 @@ class Remnawave:
             response = body.get("response") or {}
             page = response.get("users") or []
             total = response.get("total")
-            users.extend(page)
+            for u in page:
+                uid = u.get("id")
+                if uid in seen:
+                    raise MigrationError(f"list users: duplicate id {uid}")
+                seen.add(uid)
+                users.append(u)
             start += len(page)
             if total is None:
                 raise MigrationError("list users: missing total")
@@ -126,17 +110,36 @@ class Remnawave:
         return users
 
     def get_user(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """GET /api/users/{id}. Fail-closed: проверяет id, username, присутствие
+        поля description и допустимый тип его значения. Отсутствующее поле
+        не считается null — это ошибка. 404 — пользователь отсутствует."""
         status, body = self._req("GET", f"/api/users/{user_id}")
         if status == 404:
             return None
         if status != 200:
             raise MigrationError(f"get user {user_id} HTTP {status}: {body}")
-        return body.get("response") or {}
+        response = body.get("response")
+        if not isinstance(response, dict):
+            raise MigrationError(f"get user {user_id}: response is not an object")
+        if response.get("id") != user_id:
+            raise MigrationError(f"get user {user_id}: id mismatch")
+        if not isinstance(response.get("username"), str):
+            raise MigrationError(f"get user {user_id}: username missing/invalid")
+        if "description" not in response:
+            raise MigrationError(f"get user {user_id}: description field missing")
+        desc = response["description"]
+        if desc is not None and not isinstance(desc, str):
+            raise MigrationError(f"get user {user_id}: invalid description type")
+        return response
 
     def get_metadata(self, user_id: int) -> Optional[Dict[str, Any]]:
+        """GET /api/metadata/user/{id}. Отсутствие — только 404 A226. Пустое
+        тело, неожиданный статус, иной 404 и не-объект metadata — ошибка."""
         status, body = self._req("GET", f"/api/metadata/user/{user_id}")
         if status == 404:
-            return None
+            if isinstance(body, dict) and body.get("errorCode") == A226_NOT_FOUND:
+                return None
+            raise MigrationError(f"get metadata {user_id}: 404 without A226")
         if status != 200:
             raise MigrationError(f"get metadata {user_id} HTTP {status}: {body}")
         metadata = body.get("response", {}).get("metadata")
@@ -168,20 +171,24 @@ def shm_service_info_value(description: str) -> str:
     return description
 
 
-def merged_metadata(old: Optional[Dict[str, Any]], info: str) -> Dict[str, Any]:
+def expected_metadata(old: Optional[Dict[str, Any]], info: str) -> Dict[str, Any]:
     base = dict(old or {})
-    if "shm_service_info" in base:
-        # Уже есть — не перезаписываем.
-        return base
-    merged = dict(base)
-    merged["shm_service_info"] = info
-    return merged
+    base["shm_service_info"] = info
+    return base
 
 
-# --- backup (immutable, closed) ---
+def has_conflicting_shm_info(metadata: Optional[Dict[str, Any]], info: str) -> bool:
+    """Существующий shm_service_info, не равный исходному description, — конфликт."""
+    if not metadata or "shm_service_info" not in metadata:
+        return False
+    return metadata["shm_service_info"] != info
 
-def _backup_dir(path: str) -> str:
-    return os.path.dirname(os.path.abspath(path))
+
+# --- backup (immutable, dedicated closed dir) ---
+
+def default_backup_path() -> str:
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(state, "vff-description-migration", "backup.json")
 
 
 def load_backup(path: str) -> List[Dict[str, Any]]:
@@ -193,9 +200,11 @@ def load_backup(path: str) -> List[Dict[str, Any]]:
 
 
 def write_backup(path: str, rows: List[Dict[str, Any]]) -> None:
-    directory = _backup_dir(path)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    os.chmod(directory, 0o700)
+    directory = os.path.dirname(os.path.abspath(path))
+    # Выделенный закрытый каталог создаётся только если его ещё нет; права
+    # произвольного существующего родительского каталога не изменяются.
+    if not os.path.isdir(directory):
+        os.makedirs(directory, mode=0o700)
     if os.path.exists(path):
         raise MigrationError(f"backup already exists: {path} (refusing to overwrite)")
     tmp = path + ".tmp"
@@ -227,13 +236,12 @@ def collect_rows(rw: Remnawave, users: List[Dict[str, Any]]) -> List[Dict[str, A
     return rows
 
 
-# --- migration ---
+# --- migration (INF-02/03/05) ---
 
 def apply_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
     user_id = row["id"]
     counters.total += 1
 
-    # INF-05: повторно читаем фактическое состояние перед изменением.
     user = rw.get_user(user_id)
     if user is None:
         counters.missing += 1
@@ -245,14 +253,24 @@ def apply_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
         return
 
     info = shm_service_info_value(row["old_description"])
-    merged = merged_metadata(row["old_metadata"], info)
+    expected = expected_metadata(row["old_metadata"], info)
     current_description = user.get("description")
     current_metadata = rw.get_metadata(user_id)
 
+    # INF-03: существующий shm_service_info, отличный от исходного description, — конфликт.
+    if has_conflicting_shm_info(current_metadata, info):
+        counters.conflict += 1
+        print(f"  CONFLICT id={user_id}: shm_service_info differs from original description")
+        return
+
     if classify(current_description) == "empty":
-        # description уже очищен — миграция завершена (или частично: metadata
-        # может быть записан, а может ещё нет). Идемпотентно пропускаем.
-        counters.skipped += 1
+        # INF-05: пустое description — успешно мигрировано только при полном
+        # соответствии metadata ожидаемому результату.
+        if current_metadata == expected:
+            counters.skipped += 1
+        else:
+            counters.conflict += 1
+            print(f"  CONFLICT id={user_id}: description empty but metadata mismatch")
         return
 
     if current_description != row["old_description"]:
@@ -261,9 +279,8 @@ def apply_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
         return
 
     # description совпадает с исходным.
-    if current_metadata == merged:
-        # Частичное выполнение: metadata уже записан, description ещё нет
-        # (прерванная миграция). Только очищаем description.
+    if current_metadata == expected:
+        # Частичное выполнение: metadata записан, description ещё нет.
         rw.patch_description(user_id, None)
         after = rw.get_user(user_id)
         if after is None or classify(after.get("description")) != "empty":
@@ -279,18 +296,14 @@ def apply_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
         print(f"  CONFLICT id={user_id}: metadata changed")
         return
 
-    # Полная миграция: metadata ещё исходный.
-    # 1. write metadata (merge)
-    rw.put_metadata(user_id, merged)
-    # 2. verify metadata before clearing description (INF-02/INF-05)
+    # Полная миграция.
+    rw.put_metadata(user_id, expected)
     verified = rw.get_metadata(user_id)
-    if verified != merged:
+    if verified != expected:
         counters.error += 1
         print(f"  ERROR id={user_id}: metadata verify failed; description NOT cleared")
         return
-    # 3. clear description
     rw.patch_description(user_id, None)
-    # 4. verify description cleared (INF-07)
     after = rw.get_user(user_id)
     if after is None or classify(after.get("description")) != "empty":
         counters.error += 1
@@ -318,33 +331,59 @@ def restore_row(rw: Remnawave, row: Dict[str, Any], counters: Counters) -> None:
         counters.missing += 1
         print(f"  MISSING id={user_id} us={row['username']}")
         return
-
-    # Текущее состояние должно соответствовать результату миграции.
-    expected_metadata = merged_metadata(row["old_metadata"], row["old_description"])
-    current_metadata = rw.get_metadata(user_id)
-    current_description = user.get("description")
-
-    if current_metadata != expected_metadata:
+    if user.get("username") != row["username"]:
         counters.conflict += 1
-        print(f"  CONFLICT id={user_id}: metadata differs from migration result")
-        return
-    if classify(current_description) != "empty":
-        counters.conflict += 1
-        print(f"  CONFLICT id={user_id}: description differs from migration result")
+        print(f"  CONFLICT id={user_id}: username changed")
         return
 
-    # Восстановление: metadata — исходное значение (отсутствие -> {}), description — исходная строка.
-    rw.put_metadata(user_id, row["old_metadata"] or {})
-    rw.patch_description(user_id, row["old_description"])
-    counters.processed += 1
-    print(f"  restored id={user_id} us={row['username']}")
+    info = shm_service_info_value(row["old_description"])
+    expected = expected_metadata(row["old_metadata"], info)
+    original_metadata = row["old_metadata"] or {}  # отсутствие -> {}
+    description = user.get("description")
+    metadata = rw.get_metadata(user_id)
+
+    # Четыре состояния.
+    if description == row["old_description"] and metadata == row["old_metadata"]:
+        # исходная / уже восстановленная — skip
+        counters.skipped += 1
+        return
+    if description == row["old_description"] and metadata == expected:
+        # частично: metadata записан, description ещё нет — восстановить metadata
+        rw.put_metadata(user_id, original_metadata)
+        verified = rw.get_metadata(user_id)
+        if verified != original_metadata:
+            counters.error += 1
+            print(f"  ERROR id={user_id}: metadata restore verify failed")
+            return
+        counters.processed += 1
+        print(f"  restored (metadata) id={user_id} us={row['username']}")
+        return
+    if classify(description) == "empty" and metadata == expected:
+        # полностью мигрирована — восстановить description, затем metadata
+        rw.patch_description(user_id, row["old_description"])
+        after = rw.get_user(user_id)
+        if after is None or after.get("description") != row["old_description"]:
+            counters.error += 1
+            print(f"  ERROR id={user_id}: description restore verify failed")
+            return
+        rw.put_metadata(user_id, original_metadata)
+        verified = rw.get_metadata(user_id)
+        if verified != original_metadata:
+            counters.error += 1
+            print(f"  ERROR id={user_id}: metadata restore verify failed")
+            return
+        counters.processed += 1
+        print(f"  restored id={user_id} us={row['username']}")
+        return
+    counters.conflict += 1
+    print(f"  CONFLICT id={user_id}: unexpected state")
 
 
 def restore(rw: Remnawave, backup: List[Dict[str, Any]]) -> Counters:
     counters = Counters()
     for row in backup:
         if row["classification"] != "shm":
-            continue  # «прочие» (тестовые) не восстанавливаются
+            continue
         restore_row(rw, row, counters)
     return counters
 
@@ -353,34 +392,59 @@ def restore(rw: Remnawave, backup: List[Dict[str, Any]]) -> Counters:
 
 def verify(rw: Remnawave, backup: List[Dict[str, Any]]) -> Counters:
     counters = Counters()
-    for row in backup:
-        user_id = row["id"]
+    backup_by_id = {r["id"]: r for r in backup}
+    shm_by_id = {r["id"]: r for r in backup if r["classification"] == "shm"}
+    other_by_id = {r["id"]: r for r in backup if r["classification"] == "other"}
+
+    users = rw.list_users()
+    for u in users:
+        user_id = u["id"]
         counters.total += 1
-        user = rw.get_user(user_id)
-        if user is None:
-            counters.missing += 1
-            print(f"  MISSING id={user_id} us={row['username']}")
-            continue
-        if row["classification"] == "other":
-            # Пять тестовых учёток должны остаться неизменными.
-            if user.get("description") != row["old_description"]:
+        description = u.get("description")
+        cls = classify(description)
+
+        if user_id in shm_by_id:
+            row = shm_by_id[user_id]
+            user = rw.get_user(user_id)
+            if user is None:
+                counters.missing += 1
+                print(f"  MISSING id={user_id} us={row['username']}")
+                continue
+            if classify(user.get("description")) != "empty":
+                counters.error += 1
+                print(f"  ERROR id={user_id}: SHM description not cleared")
+                continue
+            meta = rw.get_metadata(user_id)
+            expected = expected_metadata(row["old_metadata"], row["old_description"])
+            if meta != expected:
+                counters.error += 1
+                print(f"  ERROR id={user_id}: metadata mismatch")
+                continue
+            counters.processed += 1
+        elif user_id in other_by_id:
+            row = other_by_id[user_id]
+            if description != row["old_description"]:
                 counters.error += 1
                 print(f"  ERROR id={user_id}: 'other' description changed")
-            else:
-                counters.processed += 1
-            continue
-        # SHM: description очищен, metadata мигрирован.
-        if classify(user.get("description")) != "empty":
-            counters.error += 1
-            print(f"  ERROR id={user_id}: description not cleared")
-            continue
-        meta = rw.get_metadata(user_id)
-        expected = merged_metadata(row["old_metadata"], row["old_description"])
-        if meta != expected:
-            counters.error += 1
-            print(f"  ERROR id={user_id}: metadata mismatch")
-            continue
-        counters.processed += 1
+                continue
+            meta = rw.get_metadata(user_id)
+            if meta != row["old_metadata"]:
+                counters.error += 1
+                print(f"  ERROR id={user_id}: 'other' metadata changed")
+                continue
+            counters.processed += 1
+        else:
+            # Пользователи вне первоначального backup.
+            if cls == "shm":
+                counters.error += 1
+                print(f"  ERROR id={user_id}: unexpected SHM description outside backup")
+                continue
+            if cls == "other":
+                counters.error += 1
+                print(f"  ERROR id={user_id}: unknown non-standard description")
+                continue
+            counters.processed += 1
+
     return counters
 
 
@@ -395,6 +459,14 @@ def _load_rw() -> Remnawave:
     return Remnawave(base, token)
 
 
+def _report(phase: str, counters: Counters) -> None:
+    print(
+        f"{phase}: total={counters.total} processed={counters.processed} "
+        f"skipped={counters.skipped} conflict={counters.conflict} "
+        f"error={counters.error} missing={counters.missing}"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="report only, no writes (default)")
@@ -402,7 +474,7 @@ def main() -> int:
     ap.add_argument("--backup-only", action="store_true", help="write backup only")
     ap.add_argument("--verify", action="store_true", help="read-only verification")
     ap.add_argument("--restore", metavar="BACKUP", help="rollback from a backup file")
-    ap.add_argument("--backup", default="description-migration-backup.json")
+    ap.add_argument("--backup", default=default_backup_path())
     args = ap.parse_args()
 
     rw = _load_rw()
@@ -412,17 +484,17 @@ def main() -> int:
         _report("restore", counters)
         return 0 if counters.ok() else 1
 
-    users = rw.list_users()
-
     if args.verify:
         counters = verify(rw, load_backup(args.backup))
         _report("verify", counters)
         return 0 if counters.ok() else 1
 
-    # Одна неизменяемая первоначальная копия на всю миграцию. Повторный
-    # `--apply` (продолжение прерванной миграции) загружает уже существующий
-    # backup и НЕ перезаписывает его.
+    users = rw.list_users()
+
     if args.apply:
+        # Одна неизменяемая первоначальная копия на всю миграцию. Повторный
+        # --apply (продолжение прерванной миграции) загружает существующий
+        # backup и не перезаписывает его.
         if os.path.exists(args.backup):
             rows = load_backup(args.backup)
         else:
@@ -446,14 +518,6 @@ def main() -> int:
 
     print("dry-run: no changes applied (use --apply to migrate)")
     return 0
-
-
-def _report(phase: str, counters: Counters) -> None:
-    print(
-        f"{phase}: total={counters.total} processed={counters.processed} "
-        f"skipped={counters.skipped} conflict={counters.conflict} "
-        f"error={counters.error} missing={counters.missing}"
-    )
 
 
 if __name__ == "__main__":

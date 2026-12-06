@@ -68,6 +68,7 @@ def _stable_user() -> Dict[str, Any]:
         "hwidDeviceLimit": 4,
         "activeInternalSquads": [STABLE_SQUAD],
         "externalSquadUuid": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        "description": "SHM: login=alice, name=Alice Example, url=https://t.me/alice_tg",
     }
 
 
@@ -93,6 +94,7 @@ def _created_user(payload: Dict[str, Any]) -> Dict[str, Any]:
         "trafficLimitStrategy": payload.get("trafficLimitStrategy"),
         "activeInternalSquads": payload.get("activeInternalSquads"),
         "externalSquadUuid": payload.get("externalSquadUuid"),
+        "description": payload.get("description"),
     }
     if "hwidDeviceLimit" in payload:
         user["hwidDeviceLimit"] = payload["hwidDeviceLimit"]
@@ -403,6 +405,15 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == SUB_PATH:
             status, body = self._subscription()
             self._reply(status, body)
+            return
+        if parsed.path.startswith("/api/users/") and parsed.path != USER_PATH:
+            user_id = int(parsed.path.rsplit("/", 1)[1])
+            with STATE.lock:
+                user = STATE.users.get(USERNAME)
+            if user is None or user.get("id") != user_id:
+                self._reply(404, _dumps({"errorCode": "A063", "message": "User with specified params not found"}))
+                return
+            self._reply(200, _dumps({"response": user}))
             return
         if parsed.path.startswith("/api/metadata/user/"):
             with STATE.lock:

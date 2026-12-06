@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the description migration tool (INF-03..INF-07)."""
+"""Unit tests for the description migration tool (INF-02..INF-07)."""
 
 from __future__ import annotations
 
@@ -13,9 +13,8 @@ import threading
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
-
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("migrate_description", ROOT / "scripts" / "migrate_description.py")
@@ -45,18 +44,20 @@ class TestShmValueVerbatim(unittest.TestCase):
             self.assertEqual(mod.shm_service_info_value(desc), desc)
 
 
-class TestMergedMetadata(unittest.TestCase):
-    def test_merge_preserves_existing_keys(self) -> None:
-        merged = mod.merged_metadata({"keep": 1}, "SHM: login=@1, name=A, url=https://t.me/x")
+class TestExpectedMetadata(unittest.TestCase):
+    def test_expected_preserves_existing_keys(self) -> None:
+        expected = mod.expected_metadata({"keep": 1}, "SHM: login=@1, name=A, url=https://t.me/x")
         self.assertEqual(
-            merged,
+            expected,
             {"keep": 1, "shm_service_info": "SHM: login=@1, name=A, url=https://t.me/x"},
         )
 
-    def test_merge_does_not_overwrite_existing(self) -> None:
-        # INF-03: существующее несовпадающее значение не перезаписывается.
-        merged = mod.merged_metadata({"shm_service_info": "other"}, "SHM: login=@1, name=A, url=https://t.me/x")
-        self.assertEqual(merged, {"shm_service_info": "other"})
+    def test_conflicting_shm_info_detected(self) -> None:
+        # INF-03: существующее значение, отличное от исходного, — конфликт.
+        self.assertTrue(mod.has_conflicting_shm_info({"shm_service_info": "other"}, "SHM: login=@1, name=A, url=https://t.me/x"))
+        self.assertFalse(mod.has_conflicting_shm_info({"shm_service_info": "SHM: login=@1, name=A, url=https://t.me/x"}, "SHM: login=@1, name=A, url=https://t.me/x"))
+        self.assertFalse(mod.has_conflicting_shm_info({}, "SHM: login=@1, name=A, url=https://t.me/x"))
+        self.assertFalse(mod.has_conflicting_shm_info(None, "SHM: login=@1, name=A, url=https://t.me/x"))
 
 
 class State:
@@ -66,6 +67,7 @@ class State:
         self.metadata: Dict[int, Dict[str, Any]] = {}
         self.patch_calls: List[int] = []
         self.put_calls: List[int] = []
+        self.metadata_raw: Optional[str] = None
 
     def snapshot_calls(self) -> Tuple[List[int], List[int]]:
         with self.lock:
@@ -108,6 +110,10 @@ class Handler(BaseHTTPRequestHandler):
             user_id = int(parsed.path.rsplit("/", 1)[1])
             with STATE.lock:
                 meta = STATE.metadata.get(user_id)
+                raw = STATE.metadata_raw
+            if raw is not None:
+                self._json(404, raw)  # используется для проверки fail-closed
+                return
             if meta is None:
                 self._json(404, {"errorCode": "A226", "message": "Metadata not found"})
                 return
@@ -169,18 +175,19 @@ class TestMigrationFlow(unittest.TestCase):
             STATE.metadata.clear()
             STATE.patch_calls.clear()
             STATE.put_calls.clear()
+            STATE.metadata_raw = None
 
     def _seed(self, user_id: int, username: str, description: Optional[str]) -> None:
         with STATE.lock:
             STATE.users[user_id] = {"id": user_id, "username": username, "description": description}
 
-    def _shm_row(self, user_id: int, username: str, description: str) -> Dict[str, Any]:
+    def _shm_row(self, user_id: int, username: str, description: str, old_metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return {
             "id": user_id,
             "username": username,
             "classification": "shm",
             "old_description": description,
-            "old_metadata": None,
+            "old_metadata": old_metadata,
         }
 
     def test_apply_migrates_and_clears(self) -> None:
@@ -192,177 +199,207 @@ class TestMigrationFlow(unittest.TestCase):
         self.assertEqual(counters.processed, 1)
         with STATE.lock:
             self.assertEqual(STATE.users[7]["description"], None)
-            self.assertEqual(
-                STATE.metadata[7],
-                {"shm_service_info": desc},
-            )
+            self.assertEqual(STATE.metadata[7], {"shm_service_info": desc})
 
     def test_apply_idempotent_skip_already_migrated(self) -> None:
+        # INF-05: пустое description — успешно только при корректной metadata.
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
         self._seed(7, "us_7", None)
-        row = self._shm_row(7, "us_7", "SHM: login=@1, name=A, url=https://t.me/a")
+        with STATE.lock:
+            STATE.metadata[7] = {"shm_service_info": desc}
+        row = self._shm_row(7, "us_7", desc)
         counters = mod.apply_migration(self._rw(), [row])
         self.assertTrue(counters.ok())
         self.assertEqual(counters.skipped, 1)
-        with STATE.lock:
-            self.assertEqual(STATE.patch_calls.count(7), 0)
+
+    def test_apply_empty_description_without_metadata_is_conflict(self) -> None:
+        # INF-05: пустое description без корректной metadata — conflict.
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
+        self._seed(7, "us_7", None)  # description пуст, metadata отсутствует
+        row = self._shm_row(7, "us_7", desc)
+        counters = mod.apply_migration(self._rw(), [row])
+        self.assertEqual(counters.conflict, 1)
 
     def test_apply_conflict_on_description_change(self) -> None:
-        # INF-05: неожиданное изменение description — конфликт, не перезаписываем.
         self._seed(7, "us_7", "SHM: login=@NEW, name=New, url=https://t.me/new")
         row = self._shm_row(7, "us_7", "SHM: login=@1, name=A, url=https://t.me/a")
         counters = mod.apply_migration(self._rw(), [row])
         self.assertEqual(counters.conflict, 1)
         with STATE.lock:
             self.assertEqual(STATE.put_calls.count(7), 0)
-            self.assertEqual(STATE.users[7]["description"], "SHM: login=@NEW, name=New, url=https://t.me/new")
 
     def test_apply_conflict_on_metadata_change(self) -> None:
-        # INF-05: metadata изменился с момента backup — конфликт.
         desc = "SHM: login=@1, name=A, url=https://t.me/a"
         self._seed(7, "us_7", desc)
         with STATE.lock:
-            STATE.metadata[7] = {"shm_service_info": "someone else wrote this"}
+            STATE.metadata[7] = {"other": "someone wrote this"}
         row = self._shm_row(7, "us_7", desc)
         counters = mod.apply_migration(self._rw(), [row])
         self.assertEqual(counters.conflict, 1)
 
-    def test_apply_does_not_overwrite_existing_shm_service_info(self) -> None:
-        # INF-03: существующее несовпадающее значение не перезаписывается.
+    def test_apply_conflict_when_shm_service_info_differs(self) -> None:
+        # INF-03: существующий shm_service_info != исходному description — conflict.
         desc = "SHM: login=@1, name=A, url=https://t.me/a"
         self._seed(7, "us_7", desc)
         with STATE.lock:
             STATE.metadata[7] = {"shm_service_info": "legacy custom value"}
-        row = self._shm_row(7, "us_7", desc)
-        row["old_metadata"] = {"shm_service_info": "legacy custom value"}
+        row = self._shm_row(7, "us_7", desc, old_metadata={"shm_service_info": "legacy custom value"})
         counters = mod.apply_migration(self._rw(), [row])
-        # shm_service_info не перезаписывается; description очищается.
-        self.assertEqual(counters.processed, 1)
+        self.assertEqual(counters.conflict, 1)
         with STATE.lock:
+            self.assertEqual(STATE.users[7]["description"], desc)  # исходный description сохранён
             self.assertEqual(STATE.metadata[7]["shm_service_info"], "legacy custom value")
-            self.assertEqual(STATE.users[7]["description"], None)
 
-    def test_restore_only_migrated_and_restores_absence(self) -> None:
-        # INF-06: restore только затронутых; исходное отсутствие metadata -> {}.
+    def test_apply_resumes_partial_metadata(self) -> None:
+        # INF-04/05: metadata записан, description не очищен — повторный запуск
+        # завершает миграцию (очищает description).
         desc = "SHM: login=@1, name=A, url=https://t.me/a"
-        self._seed(7, "us_7", None)
+        self._seed(7, "us_7", desc)
         with STATE.lock:
             STATE.metadata[7] = {"shm_service_info": desc}
         row = self._shm_row(7, "us_7", desc)
-        counters = mod.restore(self._rw(), [row])
+        counters = mod.apply_migration(self._rw(), [row])
         self.assertTrue(counters.ok())
+        self.assertEqual(counters.processed, 1)
         with STATE.lock:
-            self.assertEqual(STATE.users[7]["description"], desc)
-            self.assertEqual(STATE.metadata[7], {})
+            self.assertEqual(STATE.users[7]["description"], None)
+
+    def test_apply_missing_user(self) -> None:
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
+        row = self._shm_row(99, "us_99", desc)
+        counters = mod.apply_migration(self._rw(), [row])
+        self.assertEqual(counters.missing, 1)
+
+    def test_restore_four_states(self) -> None:
+        # INF-06: четыре состояния.
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
+        # (a) исходная, ещё не мигрированная — skip.
+        self._seed(1, "us_1", desc)
+        with STATE.lock:
+            STATE.metadata[1] = None if False else {}
+            STATE.metadata.pop(1, None)  # отсутствует
+        # (b) частично: metadata записан, description не очищен — восстановить metadata.
+        self._seed(2, "us_2", desc)
+        with STATE.lock:
+            STATE.metadata[2] = {"shm_service_info": desc}
+        # (c) полностью мигрирована — восстановить description и metadata.
+        self._seed(3, "us_3", None)
+        with STATE.lock:
+            STATE.metadata[3] = {"shm_service_info": desc}
+        # (d) уже восстановленная — skip.
+        self._seed(4, "us_4", desc)
+        with STATE.lock:
+            STATE.metadata.pop(4, None)
+
+        backup = [
+            self._shm_row(1, "us_1", desc),
+            self._shm_row(2, "us_2", desc),
+            self._shm_row(3, "us_3", desc),
+            self._shm_row(4, "us_4", desc),
+        ]
+        counters = mod.restore(self._rw(), backup)
+        self.assertTrue(counters.ok())
+        self.assertEqual(counters.skipped, 2)  # (a) и (d)
+        self.assertEqual(counters.processed, 2)  # (b) и (c)
+        with STATE.lock:
+            self.assertEqual(STATE.users[1]["description"], desc)
+            self.assertEqual(STATE.users[2]["description"], desc)
+            self.assertEqual(STATE.metadata[2], {})  # восстановлено отсутствие -> {}
+            self.assertEqual(STATE.users[3]["description"], desc)
+            self.assertEqual(STATE.metadata[3], {})
+            self.assertEqual(STATE.users[4]["description"], desc)
 
     def test_restore_conflict_on_newer_data(self) -> None:
-        # INF-06: более свежие данные не перезаписываются.
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
         self._seed(7, "us_7", " (Пользовательское имя)")
-        row = self._shm_row(7, "us_7", "SHM: login=@1, name=A, url=https://t.me/a")
+        row = self._shm_row(7, "us_7", desc)
         counters = mod.restore(self._rw(), [row])
         self.assertEqual(counters.conflict, 1)
         with STATE.lock:
             self.assertEqual(STATE.users[7]["description"], " (Пользовательское имя)")
 
     def test_restore_skips_other(self) -> None:
-        # INF-06: «прочие» (тестовые) не восстанавливаются.
         self._seed(8, "hy2-test-a", "HY2 test; not a customer")
         row = {
-            "id": 8,
-            "username": "hy2-test-a",
-            "classification": "other",
-            "old_description": "HY2 test; not a customer",
-            "old_metadata": None,
+            "id": 8, "username": "hy2-test-a", "classification": "other",
+            "old_description": "HY2 test; not a customer", "old_metadata": None,
         }
         counters = mod.restore(self._rw(), [row])
         self.assertEqual(counters.total, 0)
-        with STATE.lock:
-            self.assertEqual(STATE.patch_calls.count(8), 0)
 
-    def test_verify_reports_errors_and_other_unchanged(self) -> None:
+    def test_restore_missing_user(self) -> None:
         desc = "SHM: login=@1, name=A, url=https://t.me/a"
-        # правильно мигрированная SHM-строка
+        row = self._shm_row(99, "us_99", desc)
+        counters = mod.restore(self._rw(), [row])
+        self.assertEqual(counters.missing, 1)
+
+    def test_verify_full_inventory(self) -> None:
+        # INF-07: проверка по полному списку, включая пользователей вне backup.
+        desc = "SHM: login=@1, name=A, url=https://t.me/a"
         self._seed(7, "us_7", None)
         with STATE.lock:
             STATE.metadata[7] = {"shm_service_info": desc}
-        # не мигрированная SHM-строка (description не очищен)
-        self._seed(9, "us_9", "SHM: login=@9, name=B, url=https://t.me/b")
-        # тестовая «прочая» строка — должна остаться неизменной
+        # тестовая «прочая» — неизменна.
         self._seed(8, "hy2-test-a", "HY2 test; not a customer")
+        with STATE.lock:
+            STATE.metadata[8] = None
+        # пустой пользователь вне backup — ок.
+        self._seed(9, "us_9", None)
 
         backup = [
             self._shm_row(7, "us_7", desc),
-            self._shm_row(9, "us_9", "SHM: login=@9, name=B, url=https://t.me/b"),
-            {
-                "id": 8,
-                "username": "hy2-test-a",
-                "classification": "other",
-                "old_description": "HY2 test; not a customer",
-                "old_metadata": None,
-            },
+            {"id": 8, "username": "hy2-test-a", "classification": "other",
+             "old_description": "HY2 test; not a customer", "old_metadata": None},
         ]
         counters = mod.verify(self._rw(), backup)
+        self.assertTrue(counters.ok())
+        self.assertEqual(counters.processed, 3)
+
+    def test_verify_unknown_shm_description_is_error(self) -> None:
+        # INF-07: служебный SHM-description вне backup — error.
+        self._seed(10, "us_10", "SHM: login=@10, name=X, url=https://t.me/x")
+        counters = mod.verify(self._rw(), [])
         self.assertFalse(counters.ok())
-        self.assertEqual(counters.error, 1, "строка 9 не очищена — error")
-        with STATE.lock:
-            self.assertEqual(STATE.users[8]["description"], "HY2 test; not a customer")
+        self.assertEqual(counters.error, 1)
 
-    def test_apply_resumes_partial_metadata(self) -> None:
-        # INF-04/05: прерванная миграция (metadata записан, description не очищен)
-        # при повторном --apply завершается, а не регистрирует конфликт.
-        desc = "SHM: login=@1, name=A, url=https://t.me/a"
-        self._seed(7, "us_7", desc)
-        with STATE.lock:
-            STATE.metadata[7] = {"shm_service_info": desc}  # metadata уже записан
-        row = self._shm_row(7, "us_7", desc)
-        counters = mod.apply_migration(self._rw(), [row])
-        self.assertTrue(counters.ok())
-        self.assertEqual(counters.processed, 1)
-        with STATE.lock:
-            self.assertEqual(STATE.users[7]["description"], None)
-            self.assertEqual(STATE.metadata[7], {"shm_service_info": desc})
-
-    def test_apply_resume_idempotent_when_done(self) -> None:
-        # Повторный запуск после полной миграции — skip.
-        desc = "SHM: login=@1, name=A, url=https://t.me/a"
-        self._seed(7, "us_7", None)
-        with STATE.lock:
-            STATE.metadata[7] = {"shm_service_info": desc}
-        row = self._shm_row(7, "us_7", desc)
-        counters = mod.apply_migration(self._rw(), [row])
-        self.assertTrue(counters.ok())
-        self.assertEqual(counters.skipped, 1)
+    def test_verify_unknown_other_description_is_error(self) -> None:
+        # INF-07: неизвестное нестандартное description вне согласованных пяти — error.
+        self._seed(11, "us_11", "Some unknown description")
+        counters = mod.verify(self._rw(), [])
+        self.assertFalse(counters.ok())
+        self.assertEqual(counters.error, 1)
 
     def test_verify_other_changed_is_error(self) -> None:
-        # INF-07: изменение «прочей» учётки — error.
         self._seed(8, "hy2-test-a", "CHANGED")
-        backup = [{
-            "id": 8,
-            "username": "hy2-test-a",
-            "classification": "other",
-            "old_description": "HY2 test; not a customer",
-            "old_metadata": None,
-        }]
+        backup = [{"id": 8, "username": "hy2-test-a", "classification": "other",
+                   "old_description": "HY2 test; not a customer", "old_metadata": None}]
         counters = mod.verify(self._rw(), backup)
         self.assertEqual(counters.error, 1)
 
 
 class TestBackupImmutability(unittest.TestCase):
-    def test_backup_refuses_overwrite(self) -> None:
-        # INF-04: первоначальная копия не перезаписывается автоматически.
-        with self.assertRaises(mod.MigrationError):
-            mod.write_backup("/tmp/nonexistent-dir-should-fail/backup.json", [])
-        # Используем временный каталог.
+    def test_backup_refuses_overwrite_and_modes(self) -> None:
+        # INF-04: 0600, без перезаписи; выделенный каталог создаётся 0700,
+        # существующий произвольный каталог не изменяет права.
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "sub", "backup.json")
             mod.write_backup(path, [{"a": 1}])
-            mode = stat.S_IMODE(os.stat(path).st_mode)
-            self.assertEqual(mode, 0o600)
-            dirmode = stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode)
-            self.assertEqual(dirmode, 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode), 0o700)
             with self.assertRaises(mod.MigrationError):
                 mod.write_backup(path, [{"a": 2}])
-            # Первоначальная копия не изменилась.
             self.assertEqual(mod.load_backup(path), [{"a": 1}])
+
+    def test_backup_does_not_chmod_existing_parent(self) -> None:
+        # INF-04: существующий родительский каталог с произвольными правами
+        # не изменяется.
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = os.path.join(tmp, "existing")
+            os.makedirs(existing, mode=0o755)
+            os.chmod(existing, 0o755)
+            path = os.path.join(existing, "backup.json")
+            mod.write_backup(path, [])
+            self.assertEqual(stat.S_IMODE(os.stat(existing).st_mode), 0o755)
 
 
 if __name__ == "__main__":

@@ -208,6 +208,21 @@ curl() {
     fi
     printf '%s' '{"response":{"id":77}}' > "${outfile}"
   fi
+  if [[ "${url}" == *"/api/metadata/user/"* ]]; then
+    if [[ -n "${META_FILE:-}" && -f "${META_FILE}" ]]; then
+      if [[ -n "${outfile}" && "${outfile}" != "/dev/null" ]]; then cat "${META_FILE}" > "${outfile}"; fi
+      printf '%s' '200'
+    else
+      if [[ -n "${outfile}" && "${outfile}" != "/dev/null" ]]; then printf '%s' '{"errorCode":"A226","message":"Metadata not found"}' > "${outfile}"; fi
+      printf '%s' '404'
+    fi
+    return 0
+  fi
+  if [[ "${url}" == *"/api/users/"* && "${url}" != *"/by-username/"* && -n "${outfile}" && "${outfile}" != "/dev/null" ]]; then
+    printf '%s' "{\"response\":{\"id\":77,\"username\":\"${USERNAME}\",\"description\":null}}" > "${outfile}"
+    printf '%s' '200'
+    return 0
+  fi
   printf '%s' '200'
 }
 """
