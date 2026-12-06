@@ -34,6 +34,7 @@ USER_PATH = "/api/users/by-username/us_71"
 REVOKE_PATH = "/api/users/77/actions/revoke"
 DELETE_PATH = "/api/users/77"
 SHM_KEY_PATH = "/shm/v1/storage/manage/vpn_mrzb_71"
+SHM_NAME_KEY_PATH = "/shm/v1/storage/manage/vpnbot_name_71"
 
 
 class State:
@@ -216,6 +217,7 @@ class RemoveIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
                 ("POST", REVOKE_PATH),
                 ("DELETE", DELETE_PATH),
                 ("DELETE", SHM_KEY_PATH),
+                ("DELETE", SHM_NAME_KEY_PATH),
             ],
         )
 
@@ -236,6 +238,7 @@ class RemoveIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
             [
                 ("GET", USER_PATH),
                 ("DELETE", SHM_KEY_PATH),
+                ("DELETE", SHM_NAME_KEY_PATH),
             ],
         )
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Remnawave ↔ SHM template (v1.7)
+# Remnawave ↔ SHM template (v1.8)
 # Internal Squad на CREATE (один GET /api/internal-squads, без кеша):
 # 1) us.service.settings.remnawave.internal_squad_name          — fixed
 # 2) us.service.settings.remnawave.internal_squad_pool_names    — least info.membersCount
@@ -22,6 +22,13 @@
 # 0 is not a fallback for a missing setting. null != 0.
 # Lifecycle UPDATE never sends JSON null: it cannot reset an existing explicit
 # Remnawave value back to panel default. That reset is reconciliation-only.
+#
+# Subscription naming: CREATE no longer writes the legacy "SHM: login=..."
+# description. The panel profile-title uses the DESCRIPTION variable, so description
+# must stay null for customers without a custom name. The SHM service info
+# (login, name, telegram) is stored in user_meta.metadata under the
+# shm_service_info key, merged without overwriting existing metadata. REMOVE
+# deletes the SHM storage key vpnbot_name_<us.id> (best-effort, absence is ok).
 #
 # REMOVE is idempotent. GET /api/users/by-username HTTP 404 means the panel
 # user is already gone, so the event succeeds. Transport errors, HTTP 5xx,
@@ -130,6 +137,7 @@ _auth_header() {
 _http_get()    { local p="$1"; shift; curl -skS -H "$(_auth_header)" "$@" "${PANEL_URL}${p}"; }
 _http_post()   { local p="$1"; shift; curl -skS --fail-with-body -X POST -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}"; }
 _http_patch()  { local p="$1"; shift; curl -skS --fail-with-body -X PATCH -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}"; }
+_http_put()    { local p="$1"; shift; curl -skS --fail-with-body -X PUT -H "$(_auth_header)" -H 'Content-Type: application/json' "$@" "${PANEL_URL}${p}"; }
 _http_delete() { local p="$1"; shift; curl -skS --fail-with-body -X DELETE -H "$(_auth_header)" "$@" "${PANEL_URL}${p}"; }
 
 # Helpers
@@ -563,15 +571,10 @@ _build_create_payload() {
   hwid_device_limit="$(_effective_hwid_device_limit)"
   local external_squad_name="$(_effective_external_squad_name)"
   local external_squad_uuid=""
-  local login_json name_json telegram_json
 
   if [[ -n "${external_squad_name}" ]]; then
     external_squad_uuid="$(_resolve_external_squad_uuid_by_name "${external_squad_name}")"
   fi
-
-  login_json="$(_json_string_or_empty "${USER_LOGIN_JSON}")" || fail "user.login must be a JSON string"
-  name_json="$(_json_string_or_empty "${USER_FULL_NAME_JSON}")" || fail "user.full_name must be a JSON string"
-  telegram_json="$(_json_string_or_empty "${USER_TELEGRAM_LOGIN_JSON}")" || fail "user.settings.telegram.login must be a JSON string"
 
   jq -n \
     --arg username "${USERNAME}" \
@@ -579,9 +582,6 @@ _build_create_payload() {
     --argjson trafficLimitBytes "${traffic_limit_bytes}" \
     --arg trafficLimitStrategy "${traffic_limit_strategy}" \
     --arg expireAt "${expire_iso}" \
-    --argjson login "${login_json}" \
-    --argjson fullName "${name_json}" \
-    --argjson telegramLogin "${telegram_json}" \
     --arg squadUuid "${squad_uuid}" \
     --arg externalSquadUuid "${external_squad_uuid}" \
     --arg hwidDeviceLimit "${hwid_device_limit}" \
@@ -591,7 +591,7 @@ _build_create_payload() {
       trafficLimitBytes: $trafficLimitBytes,
       trafficLimitStrategy: $trafficLimitStrategy,
       expireAt: $expireAt,
-      description: ("SHM: login=" + $login + ", name=" + $fullName + ", url=https://t.me/" + $telegramLogin),
+      description: null,
       tag: null,
       telegramId: null,
       email: null
@@ -830,6 +830,48 @@ _post_new_user() {
   _fail_create_response "${http_code}" "${body_file}"
 }
 
+# Save SHM service info into user_meta.metadata (structured form of the legacy
+# "SHM: login=..., name=..., url=..." description). Only called for a newly
+# created user; existing metadata is preserved by merging keys. description
+# stays null — the panel profile-title uses DESCRIPTION which must be empty
+# for customers without a custom subscription name.
+_save_user_metadata() {
+  local user_id="$1" login_json name_json telegram_json meta_body body_file http_code curl_rc existing merged
+  _require_user_id "${user_id}"
+  login_json="$(_json_string_or_empty "${USER_LOGIN_JSON}")" || fail "user.login must be a JSON string"
+  name_json="$(_json_string_or_empty "${USER_FULL_NAME_JSON}")" || fail "user.full_name must be a JSON string"
+  telegram_json="$(_json_string_or_empty "${USER_TELEGRAM_LOGIN_JSON}")" || fail "user.settings.telegram.login must be a JSON string"
+
+  meta_body="$(jq -nc --argjson login "${login_json}" --argjson name "${name_json}" --argjson telegram "${telegram_json}" '{login: $login, name: $name, telegram: $telegram}')"
+
+  body_file="$(mktemp)" || fail "Metadata save failed for ${USERNAME}: mktemp failed"
+  http_code="$(
+    curl -skS -o "${body_file}" -w "%{http_code}" \
+      -H "$(_auth_header)" \
+      "${PANEL_URL}/api/metadata/user/${user_id}"
+  )" && curl_rc=0 || curl_rc=$?
+  http_code="${http_code//$'\r'/}"
+
+  if [[ "${curl_rc}" -ne 0 || -z "${http_code}" || "${http_code}" == "000" ]]; then
+    rm -f "${body_file}"
+    fail "Metadata read failed for ${USERNAME}: curl exit ${curl_rc:-0}"
+  fi
+  if [[ "${http_code}" == "404" ]]; then
+    existing="{}"
+  elif [[ "${http_code}" == "200" ]]; then
+    existing="$(jq -c '.response.metadata // {}' "${body_file}" 2>/dev/null || echo "{}")"
+  else
+    rm -f "${body_file}"
+    fail "Metadata read failed for ${USERNAME}: HTTP ${http_code}"
+  fi
+
+  # Существующие metadata не перезаписываются: сливаем только ключ shm_service_info.
+  merged="$(jq -c --argjson info "${meta_body}" '. + {shm_service_info: $info}' <<<"${existing}")"
+  _http_put "/api/metadata/user/${user_id}" --data "{\"metadata\": ${merged}}" >/dev/null
+  rm -f "${body_file}"
+  log "Saved SHM service info to user_meta for ${USERNAME} (id=${user_id})"
+}
+
 # Fetch subscription JSON and PUT it to SHM. Does not change the panel user.
 # A non-200 subscription or a failed PUT leaves storage unwritten and fails
 # the script, so a later CREATE can retry this step.
@@ -905,7 +947,7 @@ _save_create_subscription() {
   [[ "${put_rc}" -eq 0 ]] || fail "Upload to SHM storage vpn_mrzb_{{ us.id }} failed: curl exit ${put_rc}"
 }
 
-log "Remnawave Template v1.7"
+log "Remnawave Template v1.8"
 log "EVENT=${EVENT}"
 
 case "${EVENT}" in
@@ -933,6 +975,7 @@ case "${EVENT}" in
       _log_effective_limits
       payload="$(_build_create_payload)"
       _post_new_user "${payload}"
+      _save_user_metadata "${REMNAWAVE_CREATE_USER_ID}"
     else
       fail "User lookup failed for ${USERNAME}"
     fi
@@ -979,6 +1022,8 @@ case "${EVENT}" in
 
     log "Delete SHM key vpn_mrzb_{{ us.id }}"
     curl -skS -X DELETE -H "session-id: ${SESSION_ID}" "${API_URL}/shm/v1/storage/manage/vpn_mrzb_{{ us.id }}" >/dev/null || true
+    log "Delete SHM key vpnbot_name_{{ us.id }}"
+    curl -skS -X DELETE -H "session-id: ${SESSION_ID}" "${API_URL}/shm/v1/storage/manage/vpnbot_name_{{ us.id }}" >/dev/null || true
     log "done"
     ;;
 

@@ -37,8 +37,10 @@ COMMAND_SENTINEL = Path("/tmp/SHOULD_NOT_EXIST")
 COMMAND_TEXT = "$(touch /tmp/SHOULD_NOT_EXIST)"
 
 
-def _description(login: str, full_name: str, telegram: str) -> str:
-    return f"SHM: login={login}, name={full_name}, url=https://t.me/{telegram}"
+# CREATE no longer writes the legacy "SHM: ..." description. The panel
+# profile-title uses DESCRIPTION, so a new user's description is null.
+# Service info moves to user_meta.metadata (verified in the create idempotent
+# tests against a mock panel).
 
 
 def _render(
@@ -144,7 +146,7 @@ def _expected_payload(
         "trafficLimitBytes": traffic_limit_bytes,
         "trafficLimitStrategy": traffic_limit_strategy,
         "expireAt": EXPIRE_ISO,
-        "description": _description(login, full_name, telegram),
+        "description": None,
         "tag": None,
         "telegramId": None,
         "email": None,
@@ -180,10 +182,10 @@ class TemplateUserPayloadTests(unittest.TestCase):
             payload = json.loads(out)
         except json.JSONDecodeError as exc:
             self.fail(f"CREATE payload is not JSON: {exc}\nstdout={out!r}\nstderr={err!r}")
-        self.assertEqual(payload["description"], _description(login, full_name, telegram))
+        self.assertIsNone(payload["description"])
         return payload
 
-    def test_create_description_preserves_user_text(self) -> None:
+    def test_create_description_is_null_for_all_user_text(self) -> None:
         cases = (
             ("plain", "alice", "Alice Example", "alice_tg"),
             ("production_backtick_name", "deadlinebun", PRODUCTION_FULL_NAME, "deadlinebun"),
@@ -199,7 +201,12 @@ class TemplateUserPayloadTests(unittest.TestCase):
             with self.subTest(name=name):
                 payload = self._assert_create(login, full_name, telegram)
                 self.assertEqual(payload, _expected_payload(login, full_name, telegram))
-                self.assertNotIn("uid=", payload["description"])
+
+    def test_create_payload_does_not_contain_service_info(self) -> None:
+        payload = self._assert_create("alice", "Alice Example", "alice_tg")
+        raw = json.dumps(payload, ensure_ascii=False)
+        for token in ("SHM:", "alice", "Alice Example", "alice_tg", "t.me"):
+            self.assertNotIn(token, raw)
 
     def test_create_does_not_execute_command_substitution(self) -> None:
         self.assertFalse(COMMAND_SENTINEL.exists())
@@ -208,7 +215,6 @@ class TemplateUserPayloadTests(unittest.TestCase):
             payload,
             _expected_payload("alice", COMMAND_TEXT, "alice_tg"),
         )
-        self.assertIn(COMMAND_TEXT, payload["description"])
         self.assertFalse(
             COMMAND_SENTINEL.exists(),
             "user text was executed as a shell command",

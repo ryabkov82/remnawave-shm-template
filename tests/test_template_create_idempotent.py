@@ -106,6 +106,7 @@ class State:
         self.calls: List[Tuple[str, str]] = []
         self.payloads: List[Any] = []
         self.storage: Dict[str, Any] = {}
+        self.metadata: Dict[str, Any] = {}
         self.post_mode = "create"
         self.lookup_mode = "store"
         self.lookup_status = 200
@@ -121,6 +122,7 @@ class State:
             self.calls.clear()
             self.payloads.clear()
             self.storage.clear()
+            self.metadata.clear()
             self.post_mode = "create"
             self.lookup_mode = "store"
             self.lookup_status = 200
@@ -146,6 +148,10 @@ class State:
     def snapshot_storage(self) -> Dict[str, Any]:
         with self.lock:
             return copy.deepcopy(self.storage)
+
+    def snapshot_metadata(self) -> Dict[str, Any]:
+        with self.lock:
+            return copy.deepcopy(self.metadata)
 
     def snapshot_payloads(self) -> List[Any]:
         with self.lock:
@@ -396,6 +402,14 @@ class Handler(BaseHTTPRequestHandler):
             status, body = self._subscription()
             self._reply(status, body)
             return
+        if parsed.path.startswith("/api/metadata/user/"):
+            with STATE.lock:
+                meta = STATE.metadata.get(parsed.path)
+            if meta is None:
+                self._reply(404, _dumps({"message": "Metadata not found"}))
+                return
+            self._reply(200, _dumps({"response": {"metadata": meta}}))
+            return
         self._reply(500, _dumps({"message": "unexpected get", "path": parsed.path}))
 
     def do_POST(self) -> None:  # noqa: N802
@@ -435,6 +449,16 @@ class Handler(BaseHTTPRequestHandler):
         with STATE.lock:
             STATE.note("PUT", parsed.path)
             shm_status = STATE.shm_status
+        if parsed.path.startswith("/api/metadata/user/"):
+            try:
+                body = json.loads(raw.decode())
+            except json.JSONDecodeError:
+                self._reply(400, _dumps({"message": "bad metadata"}))
+                return
+            with STATE.lock:
+                STATE.metadata[parsed.path] = body.get("metadata", {})
+            self._reply(200, _dumps({"response": {"metadata": body.get("metadata", {})}}))
+            return
         if parsed.path != STORAGE_PATH:
             self._reply(500, _dumps({"message": "unexpected put"}))
             return
@@ -570,6 +594,7 @@ class CreateIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
             "users": STATE.snapshot_users(),
             "storage": STATE.snapshot_storage(),
             "payloads": STATE.snapshot_payloads(),
+            "metadata": STATE.snapshot_metadata(),
         }
 
     def _posts(self, result: Dict[str, Any]) -> List[Tuple[str, str]]:
@@ -606,6 +631,51 @@ class CreateIdempotencyTests(DisableEnvProxiesMixin, unittest.TestCase):
         self.assertEqual(user["expireAt"], payload["expireAt"])
         self.assertEqual(user["activeInternalSquads"], [SQUAD_UUID])
         self.assertEqual(result["storage"][STORAGE_PATH], _expected_subscription(user))
+        # description не содержит служебной информации; service info в user_meta.
+        self.assertIsNone(payload["description"])
+        meta = result["metadata"].get(f"/api/metadata/user/{user['id']}")
+        self.assertIsNotNone(meta)
+        self.assertEqual(
+            meta,
+            {
+                "shm_service_info": {
+                    "login": "alice",
+                    "name": "Alice Example",
+                    "telegram": "alice_tg",
+                }
+            },
+        )
+
+    def test_metadata_preserves_hostile_user_text(self) -> None:
+        # Враждебный текст (backtick, command substitution) попадает в user_meta
+        # как JSON-данные и не исполняется оболочкой.
+        sentinel = Path("/tmp/SHOULD_NOT_EXIST_META")
+        if sentinel.exists():
+            sentinel.unlink()
+        self.addCleanup(lambda: sentinel.unlink() if sentinel.exists() else None)
+        STATE.reset()
+        STATE.lookup_mode = "store"
+        base = f"http://127.0.0.1:{self.port}"
+        # Рендерим с враждебным текстом напрямую.
+        hostile = "$(touch /tmp/SHOULD_NOT_EXIST_META)"
+        rendered = _render("CREATE", base, base)
+        rendered = rendered.replace(json.dumps("alice"), json.dumps(hostile))
+        rendered = rendered.replace(json.dumps("Alice Example"), json.dumps(hostile))
+        rendered = rendered.replace(json.dumps("alice_tg"), json.dumps(hostile))
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "rendered.sh")
+            Path(script).write_text(rendered, encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", script], check=False, capture_output=True, text=True, timeout=20
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(sentinel.exists(), "user text executed as shell command")
+        user = STATE.snapshot_users().get(USERNAME)
+        self.assertIsNotNone(user)
+        meta = STATE.snapshot_metadata().get(f"/api/metadata/user/{user['id']}")
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta["shm_service_info"]["login"], hostile)
+        self.assertEqual(meta["shm_service_info"]["name"], hostile)
 
     def test_rerun_after_create_does_not_touch_the_panel_user(self) -> None:
         first = self._run()
