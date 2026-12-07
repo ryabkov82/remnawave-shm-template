@@ -23,14 +23,18 @@
 # Lifecycle UPDATE never sends JSON null: it cannot reset an existing explicit
 # Remnawave value back to panel default. That reset is reconciliation-only.
 #
-# Subscription naming: CREATE no longer writes the legacy "SHM: login=..."
-# description. The panel profile-title uses the DESCRIPTION variable, so description
-# must stay null for customers without a custom name. The original SHM service
+# Subscription naming: a new CREATE writes description " / <us.id>" so the
+# External Squad profile title "Brand" plus that description renders "Brand / <id>".
+# A repeated CREATE finds the existing panel user and does not POST, so a
+# custom name or any other description is left unchanged. PROLONGATE and
+# ACTIVATE send an update body without description. The original SHM service
 # info string ("SHM: login=..., name=..., url=...") is stored verbatim in
 # user_meta.metadata under the shm_service_info key (merged without overwriting
 # existing metadata; absent shm_service_info is backfilled on re-CREATE, an
-# existing one is never overwritten). REMOVE deletes the SHM storage key
-# vpnbot_name_<us.id> (best-effort, absence is ok).
+# existing one is never overwritten). An empty description or the standard
+# " / <us.id>" suffix is treated as "no custom name" when building that
+# metadata. REMOVE deletes the SHM storage key vpnbot_name_<us.id>
+# (best-effort, absence is ok).
 #
 # REMOVE is idempotent. GET /api/users/by-username HTTP 404 means the panel
 # user is already gone, so the event succeeds. Transport errors, HTTP 5xx,
@@ -275,6 +279,7 @@ REMNAWAVE_SHM_TZ="{{ server.settings.remnawave.shm_tz }}"
 REMNAWAVE_EXPIRE_SAFETY_MINUTES="{{ server.settings.remnawave.expire_safety_minutes }}"
 
 USERNAME="us_{{ us.id }}"
+USER_SERVICE_ID="{{ us.id }}"
 SANITIZE_USERNAME="{{ server.settings.remnawave.sanitize_username }}"
 SANITIZE_USERNAME="${SANITIZE_USERNAME:-false}"
 STATUS_ACTIVE="ACTIVE"
@@ -1279,6 +1284,7 @@ _build_create_payload() {
   hwid_device_limit="$(_effective_hwid_device_limit)"
   local external_squad_name="$(_effective_external_squad_name)"
   local external_squad_uuid=""
+  [[ "${USER_SERVICE_ID}" =~ ^[1-9][0-9]*$ ]] || fail "bad user_service_id"
 
   if [[ -n "${external_squad_name}" ]]; then
     external_squad_uuid="$(_resolve_external_squad_uuid_by_name "${external_squad_name}")"
@@ -1293,13 +1299,14 @@ _build_create_payload() {
     --arg squadUuid "${squad_uuid}" \
     --arg externalSquadUuid "${external_squad_uuid}" \
     --arg hwidDeviceLimit "${hwid_device_limit}" \
+    --arg description " / ${USER_SERVICE_ID}" \
     '{
       username: $username,
       status: $status,
       trafficLimitBytes: $trafficLimitBytes,
       trafficLimitStrategy: $trafficLimitStrategy,
       expireAt: $expireAt,
-      description: "",
+      description: $description,
       tag: null,
       telegramId: null,
       email: null
@@ -1620,7 +1627,8 @@ _user_description_read() {
 # Значение — исходная строка "SHM: login=..., name=..., url=...". Для
 # существующего пользователя со служебным SHM-description сохраняется исходная
 # строка (не формируется заново из потенциально изменившихся переменных);
-# для нового пользователя (description null) строка формируется из переменных.
+# для нового пользователя (пустое description или стандартный суффикс « / <id>»)
+# строка формируется из переменных.
 # Идемпотентно: существующий shm_service_info не перезаписывается. После записи
 # проверяется ПОЛНЫЙ объект metadata (readback).
 _save_user_metadata() {
@@ -1628,9 +1636,11 @@ _save_user_metadata() {
   _require_user_id "${user_id}"
 
   desc_file="$(_user_description_read "${user_id}")"
+  [[ "${USER_SERVICE_ID}" =~ ^[1-9][0-9]*$ ]] || fail "bad user_service_id"
 
-  # Пустое описание (null/"") — новый пользователь: строка формируется из переменных.
-  if jq -e 'length == 0' "${desc_file}" >/dev/null 2>&1; then
+  # Пустое описание или стандартный суффикс « / <id>» — своего имени нет.
+  # Служебная строка формируется из переменных. Чужой номер не считается стандартным.
+  if jq -e --arg expected " / ${USER_SERVICE_ID}" '. == "" or . == $expected' "${desc_file}" >/dev/null 2>&1; then
     login_json="$(_json_string_or_empty "${USER_LOGIN_JSON}")" || fail "user.login must be a JSON string"
     name_json="$(_json_string_or_empty "${USER_FULL_NAME_JSON}")" || fail "user.full_name must be a JSON string"
     telegram_json="$(_json_string_or_empty "${USER_TELEGRAM_LOGIN_JSON}")" || fail "user.settings.telegram.login must be a JSON string"
