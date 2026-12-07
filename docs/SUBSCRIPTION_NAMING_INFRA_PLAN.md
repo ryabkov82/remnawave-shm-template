@@ -1,9 +1,13 @@
 # Subscription Naming — инфраструктурная миграция description (VFF / FC)
 
-Статус: production release. Принятые ревизии: vpnbot —
-`8bd8a62ea58d59a3187bb084e4373f859de13ec7`, remnawave-shm-template —
-`6350262ad8daa8503e8436395fd31f24f1e10cb6`, vff-remnawave-auto —
-`2e0ec2f0aa54c199a55e6605306089ef01896bbd`. Выложено и принято 2026-12-06.
+Статус: production release. Текущие ревизии: vpnbot —
+`d0dd68988c81977ee1fefecaaf5957b657841d4d`
+(`vff-fc-prod-20261207-standard-title`), remnawave-shm-template —
+`870d24c10193f1875f889f7e2710e03af6296cec`
+(`prod-20261207-standard-title`). Выложено и принято 2026-12-07.
+Предыдущий релиз инфраструктуры — vpnbot `8bd8a62ea58d59a3187bb084e4373f859de13ec7`,
+remnawave-shm-template `6350262ad8daa8503e8436395fd31f24f1e10cb6`,
+vff-remnawave-auto `2e0ec2f0aa54c199a55e6605306089ef01896bbd` (2026-12-06).
 
 ## Контекст
 
@@ -74,9 +78,9 @@
 - remnawave-shm-template: **300 тестов OK** (bash -n, python unittest; вкл. новые metadata-тесты).
 - vff-remnawave-auto: **59 тестов OK** (test_subpage_branding).
 - Jinja2-рендер инвентаря: точные ожидаемые значения подтверждены.
-- Production-шаблон `templates.remnawave` имеет SHA-256
-  `eccac373d36ddad9ee2b5e38fd7abd459128cbc838edc477fa0bfb8ee640afca`, совпадает с
-  файлом из `6350262`.
+- Шаблон `templates.remnawave` на релизе 2026-12-06 имел SHA-256
+  `eccac373d36ddad9ee2b5e38fd7abd459128cbc838edc477fa0bfb8ee640afca` и совпадал с
+  файлом из `6350262`. Текущий шаблон — в разделе «Стандартный суффикс».
 - Фактическая приёмка 2026-12-06: миграция 4915/4915, verify 4954/4954; VFF и FC
   выложены, naming-флаги `enabled=true`/`sync_enabled=true`; динамический profile-title
   активен. VFF — `VPN for Friends (Семья)`, FC — `Friends Connect` (FC без пользовательских
@@ -157,3 +161,29 @@ Ansible (прежний profile_title) → `--restore` (восстановлен
   реализуют merge).
 - **Порядок обязателен**: шаблон → миграция → Ansible → флаги; иначе служебный description
   попадёт в profile-title.
+
+## Стандартный суффикс — выполнено 2026-12-07
+
+CREATE новой подписки записывает `description` ` / <user_service_id>`.
+Повторный CREATE и продление существующий description не меняют. Свой суффикс
+` (Имя)` и стандартный суффикс при сохранении metadata обрабатываются как имя,
+а не как пустая служебная строка. Шаблон дополнения трафика не изменялся.
+External Squads остались `Бренд{{DESCRIPTION}}`.
+
+Установленный шаблон `remnawave` совпадает с файлом из `870d24c`: SHA-256
+`9fc52259ce4cf6a426ab518c8fd4d85b20e3ab126d02335c1c1d074cbe5c6751`, 85493 байта.
+Дополнение `remnawave_traffic_addon` осталось
+`2d30f35ce95a74f1202aac43cda63a9b05c47c7292d28f7d40893dd86563b1e3`, 49247 байт.
+Ядро SHM не перезапускалось.
+
+Пустые description заполнены отдельно, из vpnbot
+`d0dd68988c81977ee1fefecaaf5957b657841d4d`: 4769 записей, ошибок 0.
+Повторный dry-run: подходящих 0, уже стандартных 4769, своих имён 2.
+109 пустых подписок вне VPN-for-Friends и Friends-Connect не изменялись.
+Пять тестовых description не изменялись.
+
+Приёмка владельцем пройдена. VFF: услуги 12410 и 12411, CREATE и REMOVE
+успешны, у 12411 два изменения description. Friends Connect: услуга 12412,
+CREATE, два изменения description и REMOVE. С момента установки шаблона
+задания CREATE шаблона `remnawave` только `SUCCESS`: два `mz create` и один
+`fc create`. Оба имени «Семья» сохранены: `us_7742` и `us_12136`.
