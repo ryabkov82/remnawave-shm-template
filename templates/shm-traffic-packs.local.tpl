@@ -11,6 +11,7 @@
   повтор видит settings.cancel и деньги второй раз не возвращает.
 
   REMOVE после конца периода ждёт сброса счётчика панелью и снимает пакет.
+  Для отменённого пакета он же снимает оставленную израсходованную часть.
 
   Основная подписка блокируется строкой user_services: spool держит ту же
   блокировку, пока выполняет её события, поэтому лимит не пишут двое.
@@ -114,6 +115,14 @@
            CALL user.pays.add('money', money, 'pay_system_id', 'traffic_pack_refund', 'uniq_key', 'traffic_pack_refund_' _ self,
              'comment', { user_service_id = self, returned_bytes = free, reason = 'traffic pack cancelled' });
            CALL user.set_balance('balance', money);
+         END;
+         # Израсходованная часть остаётся в лимите только до конца периода. Услуга
+         # уже снята, других событий у неё не будет, поэтому снятие этой части
+         # ставится сразу: та же задача, отложенная на 5 минут после конца периода.
+         IF free < addon;
+           wait = date.format(s.period_ends_at.replace('[TZ]', ' '), '%s') - date.format(date.format(date.now, '%Y-%m-%d %H:%M:%S', gmt = 1), '%s') + 300;
+           CALL user.srv('spool').add('status', 'DELAYED', 'event', task.event, 'settings', { user_service_id = self },
+             'executed', date.format(date.now, '%Y-%m-%d %H:%M:%S'), 'delayed', wait);
          END;
          s = us.settings;
        END;
