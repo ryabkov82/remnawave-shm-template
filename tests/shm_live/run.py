@@ -13,7 +13,7 @@ def sql(q,js=False):
     return [l.split('\t') for l in r.stdout.splitlines()]
 gw=sh('docker','network','inspect','shm-packs','--format','{{(index .IPAM.Config 0).Gateway}}')
 api='http://'+sh('docker','inspect','pk-api','--format','{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
-panel={};fail={'patch':0,'get':0};patches=[]
+panel={};fail={'patch':0,'get':0,'lost':0};patches=[]
 class P(http.server.BaseHTTPRequestHandler):
     def log_message(s,*a):pass
     def out(s,c,o):
@@ -27,7 +27,9 @@ class P(http.server.BaseHTTPRequestHandler):
     def do_PATCH(s):
         b=json.loads(s.rfile.read(int(s.headers['Content-Length'])))
         if fail['patch']>0:fail['patch']-=1;return s.out(502,{})
-        assert isinstance(b['trafficLimitBytes'],int);panel[b['username']]['limit']=b['trafficLimitBytes'];patches.append(b);s.out(200,s.view(b['username']))
+        assert isinstance(b['trafficLimitBytes'],int);panel[b['username']]['limit']=b['trafficLimitBytes'];patches.append(b)
+        if fail['lost']>0:fail['lost']-=1;return s.out(502,{})
+        s.out(200,s.view(b['username']))
 threading.Thread(target=http.server.ThreadingHTTPServer((gw,8077),P).serve_forever,daemon=True).start()
 sid=''
 def call(m,p,b=None,ok=True):
@@ -61,10 +63,10 @@ class C:
     limit=property(lambda s:panel[s.u]['limit']/GB)
     def use(s,g):panel[s.u]['used']=int(g*GB)
     bal=property(lambda s:float(sql("SELECT balance FROM users WHERE user_id=%d"%s.id)[0][0]))
-    def buy(s,ends=None,wait=True):
+    def buy(s,ends=None,wait=True,pack=None,amount=None,shift=0,**extra):
         e=ends or dt.datetime.utcnow()+dt.timedelta(days=3)
-        st={'purchase_id':uuid.uuid4().hex,'parent_user_service_id':s.sub,'period_ends_at':e.strftime('%Y-%m-%dT%H:%M:%SZ'),'base_limit_bytes':s.base*GB,'addon_bytes':s.gb*GB,'expected_amount':'%d.00'%s.cost}
-        call('PUT','/admin/service/order',{'user_id':s.id,'service_id':s.pack,'end_date':(e+dt.timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S'),'settings':st})
+        st={'purchase_id':uuid.uuid4().hex,'parent_user_service_id':s.sub,'period_ends_at':e.strftime('%Y-%m-%dT%H:%M:%SZ'),'base_limit_bytes':s.base*GB,'addon_bytes':s.gb*GB,'expected_amount':'%d.00'%(amount or s.cost)}
+        call('PUT','/admin/service/order',{'user_id':s.id,'service_id':pack or s.pack,**extra,'end_date':(e+dt.timedelta(hours=3,seconds=shift)).strftime('%Y-%m-%d %H:%M:%S'),'settings':st})
         i=int(sql("SELECT MAX(user_service_id) FROM user_services WHERE user_id=%d"%s.id)[0][0])
         if wait:s.wait(i,'ACTIVE')
         return i
@@ -96,7 +98,17 @@ c.use(1500);c.cancel(p[4]);check('всё израсходовано: лимит 
 title('Premium');c=C(8);a=c.buy();b=c.buy();check('лимит 300',c.limit,300);c.use(150);c.cancel(b);check('лимит 200',c.limit,200);check('возврат 300',c.refunds(),[300.0]);c.use(175);c.cancel(a);check('лимит 175',c.limit,175);check('возврат 75',sorted(c.refunds()),[75.0,300.0])
 title('сбой панели при отмене');c=C(3);b0=c.bal;i=c.buy();c.use(400);fail['patch']=2;c.cancel(i);check('лимит',c.limit,400);check('деньги один раз',c.refunds(),[100.0]);check('баланс',b0-c.bal,50)
 fail['get']=2;c=C(3);b0=c.bal;i=c.buy();check('сбой чтения при выдаче: лимит',c.limit,600);check('списано один раз',b0-c.bal,150)
-title('расход растёт между попытками');c=C(3);i=c.buy();c.use(400);fail['patch']=1;c.cancel(i,False);time.sleep(4);c.use(420);c.wait(i,'REMOVED');check('лимит по зафиксированному расходу',c.limit,400);check('возврат не изменился',c.refunds(),[100.0])
+title('панель не отвечает при отмене: деньги только после лимита');c=C(3);b0=c.bal;i=c.buy();c.use(400);fail['patch']=3;c.cancel(i,False);time.sleep(7);check('лимит прежний, возврата нет',(c.limit,c.refunds()),(600,[]));c.use(450);c.wait(i,'REMOVED',200);check('лимит по расходу на момент ответа панели',c.limit,450);check('возврат 75 один раз',(c.refunds(),b0-c.bal),([75.0],75.0))
+title('ответ панели потерян: лимит уменьшен, деньги один раз');c=C(3);b0=c.bal;i=c.buy();c.use(400);fail['lost']=1;c.cancel(i);check('лимит',c.limit,400);check('возврат',(c.refunds(),b0-c.bal),([100.0],50.0))
+title('ответ панели потерян при выдаче');c=C(3);b0=c.bal;fail['lost']=1;i=c.buy();check('лимит 600, возврата нет',(c.limit,c.refunds(),b0-c.bal),(600,[],150.0))
+title('пакет не выдан до конца периода');c=C(3);b0=c.bal;fail['get']=999;i=c.buy(dt.datetime.utcnow()+dt.timedelta(seconds=12),wait=False);time.sleep(14);check('деньги пока списаны',b0-c.bal,150);fail['get']=0;c.wait(i,'ACTIVE',90);check('вернулись все',(c.refunds(),c.bal,c.limit),([150.0],b0,300));check('отметка',(c.cancelled(i)['not_granted'],c.cancelled(i)['reason'],c.cancelled(i)['kept_bytes']),(1,'period_closed',0))
+title('выдать нельзя: возврат сразу')
+for n,kw,why in(('списана другая сумма',{'amount':100},'amount_mismatch'),('пакет чужого тарифа',{'pack':19,'amount':300},'parent_not_allowed'),('срок не применился',{'shift':7200},'end_date_not_applied')):
+    c=C(3);b0=c.bal;i=c.buy(**kw);check(n,(c.bal,c.limit,len(c.refunds()),c.cancelled(i)['reason']),(b0,300,1,why))
+c=C(3);b0=c.bal;call('POST','/admin/user/service/stop',{'user_id':c.id,'user_service_id':c.sub});c.wait(c.sub,'BLOCK');i=c.buy();check('подписка заблокирована',(c.bal,c.limit,c.cancelled(i)['reason']),(b0,300,'parent_not_active'))
+title('цена из заказа, а не из каталога');c=C(3);b0=c.bal;sql("UPDATE services SET cost=400 WHERE service_id=17");i=c.buy(cost=150);sql("UPDATE services SET cost=150 WHERE service_id=17");check('списано 150, лимит 600',(b0-c.bal,c.limit,c.refunds()),(150.0,600,[]))
+title('отмену начали, период закончился');c=C(3);b0=c.bal;e=dt.datetime.utcnow()+dt.timedelta(seconds=16);i=c.buy(e);c.use(400);fail['patch']=99;c.cancel(i,False);time.sleep(max(0,(e-dt.datetime.utcnow()).total_seconds())+2);panel[c.u].update(reset=dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'),used=0);fail['patch']=0;c.wait(i,'REMOVED',90);check('возврат по расходу до сброса',(c.refunds(),b0-c.bal,c.limit),([100.0],50.0,300))
+title('ручной лимит до покупки');c=C(3);panel[c.u]['limit']=450*GB;b0=c.bal;i=c.buy(wait=False);time.sleep(6);check('не тронут, задача остановлена',(c.limit,c.st(i)),(450,'PROGRESS'));print('  ',c.answer())
 title('ручной лимит');c=C(3);i=c.buy();panel[c.u]['limit']=1000*GB;c.cancel(i,False);time.sleep(8);check('не тронут',c.limit,1000);check('возврата нет',c.refunds(),[]);print('  ',c.answer())
 title('не хватает денег');c=C(3,200);i=c.buy(wait=False);time.sleep(4);check('статус',c.st(i),'NOT PAID');check('лимит',c.limit,300);check('баланс',c.bal,50);call('DELETE','/admin/user/service?user_id=%d&user_service_id=%d'%(c.id,i));c.wait(i,'REMOVED');check('возврата нет',c.refunds(),[]);check('лимит',c.limit,300)
 title('конец периода');c=C(3);e=dt.datetime.utcnow()+dt.timedelta(seconds=14);i=c.buy(e);k=c.buy(e);check('лимит 900',c.limit,900);time.sleep(max(0,(e-dt.datetime.utcnow()).total_seconds())+1);c.cancel(i,False);time.sleep(6);check('до сброса лимит держится',c.limit,900);print('  ',c.answer())

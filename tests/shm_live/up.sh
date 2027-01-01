@@ -1,5 +1,6 @@
 #!/bin/bash
 # Изолированная SHM для проверки шаблона пакетов. Удаляется сама через 4 часа.
+# up.sh <shm-admin-order-end-date.patch из vpnbot/docs>: без него SHM не принимает срок пакета.
 set -euo pipefail; umask 077
 D=/opt/shm-packs; L=vpnbot-shm-packs; mkdir -p $D
 PW=$(head -c 256 /dev/urandom | tr -dc a-zA-Z0-9 | head -c 24); echo "$PW" >$D/pw
@@ -18,6 +19,8 @@ docker run -d --name pk-mysql --label $L --network shm-packs --memory 1g -e TZ=E
 for i in $(seq 60); do docker exec pk-mysql mysql -h127.0.0.1 -ushm -p$PW shm -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done
 docker run -d --name pk-core --label $L --network shm-packs --network-alias core --memory 1g "${E[@]}" -e WORKERS_COUNT=1 8fab07f25e8f >/dev/null
 for i in $(seq 40); do docker exec pk-mysql mysql -h127.0.0.1 -ushm -p$PW shm -e 'select count(*) from templates' >/dev/null 2>&1 && break; sleep 1; done; sleep 3
+mkdir -p $D/p/app/public_html/shm; docker cp -q pk-core:/app/public_html/shm/v1.cgi $D/p/app/public_html/shm/v1.cgi
+patch -s -d $D/p -p1 <"$1"; docker cp -q $D/p/app/public_html/shm/v1.cgi pk-core:/app/public_html/shm/v1.cgi; docker restart pk-core >/dev/null
 docker run -d --name pk-spool --label $L --network shm-packs --memory 512m "${E[@]}" -e SHM_ROLE=spool 8fab07f25e8f >/dev/null
 docker run -d --name pk-api --label $L --network shm-packs --memory 256m -e ENABLE_RATE_LIMIT=false -e TRUSTED_IPS= 591735b25b46 >/dev/null
 sleep 3; docker ps --filter label=$L --format '{{.Names}} {{.Status}}'
