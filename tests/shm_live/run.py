@@ -139,7 +139,7 @@ DOC='vpnbot_auto_zz'
 def orders(c,ids,**k):
     sql("DELETE FROM storage WHERE name='%s'"%DOC);e={'user':c.id,'packs':1,'manual':True,**k};
     if ids:e['pending']={'purchase_id':ids}
-    sql("INSERT INTO storage(user_id,name,data,settings) VALUES(1,'%s','%s','{}')"%(DOC,json.dumps({'version':7,'data':{str(c.sub):e}})))
+    sql("INSERT INTO storage(user_id,name,data,settings) VALUES(1,'%s','%s','{}')"%(DOC,json.dumps({'version':7,'data':{str(c.sub):e}},separators=(',',':'))))
 def order(c,keep=False,entry=None,**k):
     e=dt.datetime.utcnow()+dt.timedelta(days=3);s=k.pop('sid',None) or sid;pid=k.pop('pid',None) or uuid.uuid4().hex
     if not keep:orders(c,pid,**(entry or {}))
@@ -159,7 +159,7 @@ c=C(3);call('POST','/admin/user/service/stop',{'user_id':c.id,'user_service_id':
 c=C(3);d=C(3);check('чужая подписка',(order(c,settings={'purchase_id':'c'*32,'parent_user_service_id':d.sub,'addon_bytes':1,'period_ends_at':'2030-01-01T00:00:00Z'},pid='c'*32)['result'],count(c)),('stale',0))
 src=open(D+'/order').read();bad=src.replace("plan = client.pays.forecast('days', p.reserve_days);","plan = client.pays.forecast('days', p.reserve_days); CALL plan.items.0.next.delete('total');");assert bad!=src
 put=lambda t:sql("REPLACE INTO templates(id,data,settings) VALUES('traffic_order',FROM_BASE64('%s'),'{}');"%__import__('base64').b64encode(t.encode()).decode())
-c=C(3,2000);renewal(c);put(bad);check('прогноз без суммы',(order(c,reserve_days=30)['result'],count(c)),('forecast',0));put(src)
+c=C(3,2000);renewal(c);put(bad);time.sleep(1.5);check('прогноз без суммы',(order(c,reserve_days=30)['result'],count(c)),('forecast',0));put(src);time.sleep(1.5) # SHM держит разобранный шаблон до секунды
 title('выключение автодокупки ждёт начатый заказ')
 def off(c,R):
     r=urllib.request.Request(api+'/shm/v1/template/traffic_document',method='POST',data=json.dumps({'name':DOC,'version':7,'data':'{"version":8,"data":{"%d":{"user":%d,"max":0}}}'%(c.sub,c.id)}).encode(),headers={'Content-Type':'application/json','session-id':sid});R.append((json.load(urllib.request.urlopen(r,timeout=60))['result'],count(c)))
@@ -167,10 +167,13 @@ bad=[]
 for wait in(0,.05,.1,.15,.2,.3,.5,.8):
     c=C(3);orders(c,'d'*32,manual=False,max=1);R=[];O=[];T=threading.Thread(target=lambda:O.append(order(c,keep=True,pid='d'*32)['result']));T.start();time.sleep(wait);off(c,R);T.join();time.sleep(1);bad+=[(wait,R,O,count(c))] if R[0][1]!=count(c) else [];print('  ',wait,O,R,count(c))
 check('после подтверждения новых списаний нет',bad,[])
+c=C(3);orders(c,'e'*32,manual=False,max=1);R=[];off(c,R);check('выключили раньше: заказ не исполнен',(R[0],order(c,keep=True,pid='e'*32)['result'],count(c)),(('saved',0),'stale',0))
+c=C(3);orders(c,'e'*32,manual=False,max=1);q=debit(c,0,3);R=[];O=[];T=threading.Thread(target=lambda:O.append(order(c,keep=True,pid='e'*32)['result']));T.start();time.sleep(.5);off(c,R);T.join();q.join();check('заказ уже идёт: выключение дождалось его',(O,R),(['created'],[('saved',1)]))
 c=C(3,450);renewal(c);r=order(c,reserve_days=30);check('запас 150 есть ровно',(r['result'],c.bal),('created',150))
 c=C(3,449);renewal(c);r=order(c,reserve_days=30);check('не хватает рубля на продление',(r['result'],float(r['reserve']),c.bal,count(c)),('reserve',150,299,0))
 c=C(3,450);renewal(c);q=debit(c,50,4);r=order(c,reserve_days=30);q.join();check('чужое списание во время заказа: запас цел',(r['result'],c.bal,count(c)),('reserve',250,0))
 c=C(3,300);q=debit(c,100,4);r=order(c);q.join();check('чужое списание: в минус не уходит',(r['result'],c.bal,count(c)),('no_money',50,0))
+c=C(3);orders(c,'b'*32,manual=False,max=1);q=threading.Thread(target=lambda:sql("START TRANSACTION;SELECT 1 FROM users WHERE user_id=1 FOR UPDATE;DO SLEEP(2);UPDATE storage SET data=REPLACE(data,'\"max\":1','\"max\":0') WHERE name='%s';COMMIT"%DOC));q.start();time.sleep(.7);r=order(c,keep=True,pid='b'*32);q.join();check('выключение уже идёт: заказ дождался и отказан',(r['result'],count(c)),('auto_off',0))
 title('документ бота: версия')
 def doc(v,d):
     r=urllib.request.Request(api+'/shm/v1/template/traffic_document',method='POST',data=json.dumps({'name':'vpnbot_auto_zz','version':v,'data':'{"version":%d,"data":{"1":%d}}'%(v+1,d)}).encode(),headers={'Content-Type':'application/json','session-id':sid});return json.load(urllib.request.urlopen(r,timeout=60))['result']
