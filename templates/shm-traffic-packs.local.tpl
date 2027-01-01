@@ -13,6 +13,10 @@
      что сделала задача, одной транзакцией. Если запуск прервался между панелью
      и SHM, следующий увидит уменьшенный лимит и вернёт деньги за ту же часть.
 
+  Расход берётся из счётчика периода. Если его сбросили вручную уже после
+  выдачи пакета, расход считается по счётчику за всё время: его значение
+  записано при выдаче в settings.granted.
+
   CREATE, который выдать уже нельзя (период закончился, подписка не работает,
   списана не та сумма, срок услуги не применился), возвращает всю оплату:
   settings.cancel с not_granted.
@@ -101,6 +105,7 @@ END }}
    END;
    limit = panel.trafficLimitBytes;
    used = panel.userTraffic.usedTrafficBytes.defined ? panel.userTraffic.usedTrafficBytes : panel.usedTrafficBytes;
+   life = panel.userTraffic.lifetimeUsedTrafficBytes;
    reset = INCLUDE num v = panel.lastTrafficResetAt;
 
    # Пакет действует до конца периода, а после него - пока панель не сбросила счётчик.
@@ -166,6 +171,19 @@ END }}
          target = limit;
        ELSE;
          IF !used.defined; res = { status = FAIL, error = 'usage_unknown' }; RETURN; END;
+         given = s.granted; again = 0;
+         IF given;
+           since = INCLUDE num v = given.at; again = reset > since;
+         ELSIF reset;
+           v = us.get_created; since = INCLUDE sec; v = panel.lastTrafficResetAt; at = INCLUDE sec;
+           again = at + zone > since;
+         END;
+         IF again;
+           IF !given.lifetime_bytes.defined || !life.defined || life < given.lifetime_bytes;
+             res = { status = STUCK, error = 'usage_reset' }; RETURN;
+           END;
+           used = given.used_bytes + life - given.lifetime_bytes;
+         END;
          free = full - used;
          IF free < 0; free = 0; END;
          IF free > addon; free = addon; END;
@@ -217,6 +235,9 @@ END }}
      IF r.http_code != 200 || r.body.response.trafficLimitBytes != target;
        res = { status = FAIL, error = 'panel_rejected', code = r.http_code }; RETURN;
      END;
+   END;
+   IF event_name == 'CREATE' && !s.granted && used.defined && life.defined;
+     CALL us.settings({ granted = { used_bytes = used, lifetime_bytes = life, at = date.format(date.now, '%Y-%m-%dT%H:%M:%SZ', gmt = 1) } }).settings_save;
    END;
    IF event_name == 'REMOVE' && now < ends && !s.cancel;
      why = 'cancelled';

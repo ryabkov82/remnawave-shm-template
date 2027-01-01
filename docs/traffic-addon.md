@@ -35,6 +35,8 @@
 
 Удаление после конца периода — обычное завершение пакета: шаблон ждёт сброса счётчика и снимает объём с лимита, деньги не возвращает. При `NO_RESET` сброс делает продление, поэтому пакет неоплаченной подписки снимается без него. Если отмену не успели начать до конца периода, задача останавливается с `cancel_missed`.
 
+Если счётчик трафика в панели сбросили вручную уже после выдачи пакета, расход считается по счётчику за всё время: его значение записано при выдаче в `settings.granted`. Клиент израсходовал 400 ГБ, счётчик сбросили, пакет отменили — возврат 100 ₽, как и без сброса. У пакетов, выданных прежним шаблоном, этой записи нет: задача останавливается с `usage_reset`, и сумму решает оператор.
+
 ## Пакет, который нельзя выдать
 
 Шаблон возвращает всю оплату и завершает задачу успешно. В `settings.cancel` стоят `not_granted: 1` и причина:
@@ -49,13 +51,20 @@
 
 Услуга такого пакета остаётся в статусе `ACTIVE` и в лимит не входит.
 
+## Заказ и документы бота
+
+Два шаблона вызывает vpnbot по HTTP. Оба работают только для администратора SHM, клиенту отвечают `denied`.
+
+- `traffic_order` (`templates/shm-traffic-order.http.tpl`) оформляет пакет. Блокирует строку клиента, проверяет номер последнего пакета, цену, баланс и деньги на продления, затем списывает. Всё в одной транзакции.
+- `traffic_document` (`templates/shm-traffic-document.http.tpl`) записывает документ бота, только если его версия не изменилась после чтения.
+
 ## Кто пишет лимит
 
 Лимит пишут два шаблона: этот и основной на `ACTIVATE`/`PROLONGATE`. Spool на время задачи держит строку `user_services` подписки, шаблон пакетов берёт ту же блокировку. Если она занята, ответ `parent_locked` и повтор.
 
 ## Настройка SHM
 
-1. Шаблон `traffic_packs` с содержимым `templates/shm-traffic-packs.local.tpl`.
+1. Шаблоны `traffic_packs`, `traffic_order` и `traffic_document` с содержимым `templates/shm-traffic-*.tpl`. Последние два нужны боту до его выкладки.
 2. Сервер с `transport=local` и `settings.remnawave.api`, `settings.remnawave.token`. Подходит и запись, где эти поля уже есть: шаблон читает только их.
 3. События `create` и `remove` категории пакета:
 
@@ -85,7 +94,7 @@
 
 Временные (`FAIL`, SHM повторяет): `cancel_started`, `neighbour_cancel` (у подписки отменяется другой пакет), `parent_locked`, `parent_in_progress`, `payment_not_confirmed`, `panel_unavailable`, `panel_rejected`, `usage_unknown`, `reset_not_confirmed`.
 
-Требуют разбора (`STUCK`): `bad_settings`, `parent_not_owned`, `parent_unlimited`, `panel_not_configured`, `limit_conflict`, `cancel_missed`, `unexpected_event`.
+Требуют разбора (`STUCK`): `bad_settings`, `parent_not_owned`, `parent_unlimited`, `panel_not_configured`, `limit_conflict`, `cancel_missed`, `usage_reset`, `unexpected_event`.
 
 Пока задача пакета в `STUCK`, услуга пакета остаётся в `PROGRESS`, и SHM откладывает разблокировку других услуг этого клиента после оплаты (`UserService::activate_services`). Поэтому такие задачи нужно разбирать сразу: исправить причину и повторить задачу либо удалить услугу.
 

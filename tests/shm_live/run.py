@@ -1,7 +1,7 @@
 """Проверка шаблона пакетов на настоящей SHM 3.7.0; панель - заглушка с тем же контрактом.
 
 Стенд поднимает up.sh. Рядом с файлом pw нужны tpl (shm-traffic-packs.local.tpl) и main
-(shm-remnawave.template.sh).
+(shm-remnawave.template.sh), order и document (shm-traffic-*.http.tpl).
 """
 import datetime as dt,http.server,json,subprocess,sys,threading,time,urllib.request,urllib.parse,uuid
 D='/opt/shm-packs';PW=open(D+'/pw').read().strip();GB=1<<30
@@ -18,7 +18,7 @@ class P(http.server.BaseHTTPRequestHandler):
     def log_message(s,*a):pass
     def out(s,c,o):
         b=json.dumps(o).encode();s.send_response(c);s.send_header('Content-Type','application/json');s.send_header('Content-Length',str(len(b)));s.end_headers();s.wfile.write(b)
-    def view(s,u):return {'response':{'id':1,'username':u,'status':'ACTIVE','trafficLimitStrategy':panel[u].get('strategy','MONTH'),'trafficLimitBytes':panel[u]['limit'],'lastTrafficResetAt':panel[u]['reset'],'userTraffic':{'usedTrafficBytes':panel[u]['used']}}}
+    def view(s,u):return {'response':{'id':1,'username':u,'status':'ACTIVE','trafficLimitStrategy':panel[u].get('strategy','MONTH'),'trafficLimitBytes':panel[u]['limit'],'lastTrafficResetAt':panel[u]['reset'],'userTraffic':{'usedTrafficBytes':panel[u]['used'],'lifetimeUsedTrafficBytes':panel[u].get('life',0)}}}
     def do_GET(s):
         u=s.path.split('/')[-1]
         if s.headers.get('Authorization')!='Bearer T':return s.out(401,{})
@@ -39,6 +39,7 @@ def call(m,p,b=None,ok=True):
         return {'http':e.code,'body':e.read().decode()[:300]}
 r=call('POST','/user/auth',{'login':'admin','password':'admin'});sid=r.get('session_id') or r.get('id') or sys.exit(str(r))
 tpl=open(D+'/tpl').read()
+for n in('order','document'):sql("REPLACE INTO templates(id,data,settings) VALUES('traffic_%s',FROM_BASE64('%s'),'{}');"%(n,__import__('base64').b64encode(open(D+'/'+n).read().encode()).decode()))
 sql("REPLACE INTO templates(id,data,settings) VALUES('traffic_packs',FROM_BASE64('%s'),'{}');"%__import__('base64').b64encode(tpl.encode()).decode())
 pack=lambda parents,b:json.dumps({'no_money_back':True,'limit_bonus_percent':0,'traffic_addon':{'brand':'vff','parent_category':'vpn-mz-test','parent_service_ids':parents,'bytes':b,'max_purchases_per_period':5}})
 plan=lambda b,s:json.dumps({'remnawave':{'traffic_limit_bytes':b,'traffic_limit_strategy':s}})
@@ -61,7 +62,10 @@ class C:
         s.base=300 if svc==3 else 100;panel[s.u]={'limit':s.base*GB,'used':0,'reset':'2026-12-01T00:20:05.000Z'}
     u=property(lambda s:'us_%d'%s.sub)
     limit=property(lambda s:panel[s.u]['limit']/GB)
-    def use(s,g):panel[s.u]['used']=int(g*GB)
+    def use(s,g):
+        was=panel[s.u]['used'];panel[s.u]['used']=int(g*GB);panel[s.u]['life']=panel[s.u].get('life',0)+max(0,int(g*GB)-was)
+    def reset(s):
+        time.sleep(1.1);panel[s.u].update(used=0,reset=dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'))
     bal=property(lambda s:float(sql("SELECT balance FROM users WHERE user_id=%d"%s.id)[0][0]))
     def buy(s,ends=None,wait=True,pack=None,amount=None,shift=0,**extra):
         e=ends or dt.datetime.utcnow()+dt.timedelta(days=3)
@@ -110,6 +114,30 @@ title('цена из заказа, а не из каталога');c=C(3);b0=c.b
 title('отмену начали, период закончился');c=C(3);b0=c.bal;e=dt.datetime.utcnow()+dt.timedelta(seconds=16);i=c.buy(e);c.use(400);fail['patch']=99;c.cancel(i,False);time.sleep(max(0,(e-dt.datetime.utcnow()).total_seconds())+2);panel[c.u].update(reset=dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'),used=0);fail['patch']=0;c.wait(i,'REMOVED',90);check('возврат по расходу до сброса',(c.refunds(),b0-c.bal,c.limit),([100.0],50.0,300))
 title('ручной лимит до покупки');c=C(3);panel[c.u]['limit']=450*GB;b0=c.bal;i=c.buy(wait=False);time.sleep(6);check('не тронут, задача остановлена',(c.limit,c.st(i)),(450,'PROGRESS'));print('  ',c.answer())
 title('ручной лимит');c=C(3);i=c.buy();panel[c.u]['limit']=1000*GB;c.cancel(i,False);time.sleep(8);check('не тронут',c.limit,1000);check('возврата нет',c.refunds(),[]);print('  ',c.answer())
+title('счётчик сбросили вручную, потом отмена');c=C(3);b0=c.bal;c.use(50);i=c.buy();c.use(400);c.reset();c.cancel(i);check('возврат 100, как без сброса',(c.limit,c.refunds(),b0-c.bal),(400,[100.0],50.0))
+c=C(3);i=c.buy();c.use(400);c.reset();c.use(150);c.cancel(i);check('после сброса израсходовано ещё 150',(c.limit,c.refunds()),(550,[25.0]))
+c=C(3);c.use(280);c.reset();i=c.buy();c.use(250);c.cancel(i);check('сброс до покупки не мешает',(c.limit,c.refunds()),(300,[150.0]))
+c=C(3);i=c.buy();sql("UPDATE user_services SET settings=JSON_REMOVE(settings,'$.granted') WHERE user_service_id=%d"%i);c.use(400);c.reset();c.cancel(i,False);time.sleep(6);check('пакет старого шаблона: решает оператор',(c.limit,c.refunds(),c.answer()),(600,[],[['STUCK','"usage_reset"']]))
+title('заказ одной транзакцией')
+def order(c,**k):
+    e=dt.datetime.utcnow()+dt.timedelta(days=3);s=k.pop('sid',None) or sid
+    b={'user_id':c.id,'service_id':c.pack,'cost':c.cost,'end_date':(e+dt.timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S'),'basis':0,'reserve_days':0,'settings':{'purchase_id':uuid.uuid4().hex,'parent_user_service_id':c.sub,'period_ends_at':e.strftime('%Y-%m-%dT%H:%M:%SZ'),'base_limit_bytes':c.base*GB,'addon_bytes':c.gb*GB,'expected_amount':'%d.00'%c.cost},**k}
+    r=urllib.request.Request(api+'/shm/v1/template/traffic_order',method='POST',data=json.dumps(b).encode(),headers={'Content-Type':'application/json','session-id':s});return json.load(urllib.request.urlopen(r,timeout=60))
+count=lambda c:len(sql("SELECT 1 FROM user_services WHERE user_id=%d AND service_id=%d"%(c.id,c.pack)))
+c=C(3);b0=c.bal;R=[];T=[threading.Thread(target=lambda:R.append(order(c)['result'])) for _ in range(5)];[t.start() for t in T];[t.join() for t in T];check('пять сразу: один заказ',(sorted(R),b0-c.bal,count(c)),(['changed']*4+['created'],150,1))
+c=C(3);check('другая цена',(order(c,cost=100)['result'],count(c)),('price',0))
+s=call('PUT','/admin/user/session?user_id=%d'%c.id,{'user_id':c.id}).get('id');check('клиенту запрещено',(order(c,sid=s),count(c)),({'result':'denied'},0))
+def debit(c,m,secs):
+    q=threading.Thread(target=lambda:sql('START TRANSACTION;UPDATE users SET balance=balance-%d WHERE user_id=%d;DO SLEEP(%d);COMMIT'%(m,c.id,secs)));q.start();time.sleep(1);return q
+def renewal(c):sql("UPDATE user_services SET expire=NOW()+INTERVAL 5 DAY WHERE user_service_id=%d"%c.sub)
+c=C(3,450);renewal(c);r=order(c,reserve_days=30);check('запас 150 есть ровно',(r['result'],c.bal),('created',150))
+c=C(3,449);renewal(c);r=order(c,reserve_days=30);check('не хватает рубля на продление',(r['result'],float(r['reserve']),c.bal,count(c)),('reserve',150,299,0))
+c=C(3,450);renewal(c);q=debit(c,50,4);r=order(c,reserve_days=30);q.join();check('чужое списание во время заказа: запас цел',(r['result'],c.bal,count(c)),('reserve',250,0))
+c=C(3,300);q=debit(c,100,4);r=order(c);q.join();check('чужое списание: в минус не уходит',(r['result'],c.bal,count(c)),('no_money',50,0))
+title('документ бота: версия')
+def doc(v,d):
+    r=urllib.request.Request(api+'/shm/v1/template/traffic_document',method='POST',data=json.dumps({'name':'vpnbot_auto_zz','version':v,'data':'{"version":%d,"data":{"1":%d}}'%(v+1,d)}).encode(),headers={'Content-Type':'application/json','session-id':sid});return json.load(urllib.request.urlopen(r,timeout=60))['result']
+sql("DELETE FROM storage WHERE name='vpnbot_auto_zz'");check('создан',doc(0,1),'saved');check('старая версия не затирает',doc(0,2),'conflict');R=[];T=[threading.Thread(target=lambda:R.append(doc(1,3))) for _ in range(5)];[t.start() for t in T];[t.join() for t in T];check('пять копий сразу: одна запись',sorted(R),['conflict']*4+['saved'])
 title('не хватает денег');c=C(3,200);i=c.buy(wait=False);time.sleep(4);check('статус',c.st(i),'NOT PAID');check('лимит',c.limit,300);check('баланс',c.bal,50);call('DELETE','/admin/user/service?user_id=%d&user_service_id=%d'%(c.id,i));c.wait(i,'REMOVED');check('возврата нет',c.refunds(),[]);check('лимит',c.limit,300)
 title('конец периода');c=C(3);e=dt.datetime.utcnow()+dt.timedelta(seconds=14);i=c.buy(e);k=c.buy(e);check('лимит 900',c.limit,900);time.sleep(max(0,(e-dt.datetime.utcnow()).total_seconds())+1);c.cancel(i,False);time.sleep(6);check('до сброса лимит держится',c.limit,900);print('  ',c.answer())
 panel[c.u].update(reset=dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'),used=0);c.wait(i,'REMOVED');check('после сброса 300',c.limit,300);c.cancel(k);check('второй снят, лимит 300',c.limit,300);check('возврата нет',c.refunds(),[])
