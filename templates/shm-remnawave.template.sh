@@ -159,6 +159,8 @@ END }}"
 # END_TESTABLE addon_packs
 
 SERVICE_PAID_AT="{{ us.withdraw.withdraw_date }}"
+SERVICE_MONTHS="{{ us.withdraw.months }}"
+SERVICE_EXPIRE_AT="{{ us.expire }}"
 
 # ---- server.settings.remnawave optional ----
 REMNAWAVE_SHM_TZ="{{ server.settings.remnawave.shm_tz }}"
@@ -626,26 +628,37 @@ _disable_user()             { local user_id="$1"; _require_user_id "${user_id}";
 _enable_user()              { local user_id="$1"; _require_user_id "${user_id}"; _http_post "/api/users/${user_id}/actions/enable" --data '{}' >/dev/null; }
 
 # DAY/WEEK/MONTH/MONTH_ROLLING are reset by Remnawave. NO_RESET is reset here
-# when a new paid period starts. A repeated task repeats the reset.
+# when a new paid period starts, once per period: a repeated task finds the
+# counter already reset. The period may be paid in advance, so a reset older than
+# its beginning does not count.
 _reset_traffic_if_needed() {
-  local user_id="$1" strategy paid last
+  local user_id="$1" strategy paid last start months
   strategy="$(_effective_traffic_limit_strategy)"
   if [[ "${strategy}" != "NO_RESET" ]]; then
     log "Traffic reset on ${EVENT}: skipped (strategy=${strategy}; managed by Remnawave)"
     return
   fi
-  if [[ "${EVENT}" == "ACTIVATE" ]]; then
-    last="${PANEL_RESET_AT:-${PANEL_CREATED_AT}}"
-    [[ -n "${last}" ]] || fail "last traffic reset is unknown"
-    last="$(date -d "${last}" +%s)" || fail "last traffic reset is unreadable"
-    paid=0
-    if [[ -n "${SERVICE_PAID_AT}" ]]; then
-      paid="$(_shm_epoch "${SERVICE_PAID_AT}")" || fail "us.withdraw.withdraw_date is unreadable"
-    fi
-    if (( paid <= last )); then
-      log "Traffic reset on ACTIVATE: skipped (strategy=${strategy}; no new payment since the last reset)"
-      return
-    fi
+  last="${PANEL_RESET_AT:-${PANEL_CREATED_AT}}"
+  if [[ -z "${last}" ]]; then
+    # A renewal resets a counter of unknown age, an unblock must not guess.
+    [[ "${EVENT}" == "PROLONGATE" ]] || fail "last traffic reset is unknown"
+    last="@0"
+  fi
+  last="$(date -d "${last}" +%s)" || fail "last traffic reset is unreadable"
+  paid=0
+  if [[ -n "${SERVICE_PAID_AT}" ]]; then
+    paid="$(_shm_epoch "${SERVICE_PAID_AT}")" || fail "us.withdraw.withdraw_date is unreadable"
+  fi
+  if [[ "${EVENT}" == "PROLONGATE" && "${SERVICE_MONTHS}" =~ ^([1-9][0-9]?)(\.0+)?$ ]]; then
+    months="${BASH_REMATCH[1]}"
+    # Not later than the beginning of the period: a month has 31 days at most.
+    start="$(_shm_epoch "${SERVICE_EXPIRE_AT}")" || fail "us.expire is unreadable"
+    start=$(( start - (months * 31 + 1) * 86400 ))
+    (( paid >= start )) || paid="${start}"
+  fi
+  if (( last > 0 && paid <= last )); then
+    log "Traffic reset on ${EVENT}: skipped (strategy=${strategy}; already reset in this paid period)"
+    return
   fi
   log "Traffic reset on ${EVENT}: enabled (strategy=${strategy})"
   _reset_user_traffic "${user_id}"

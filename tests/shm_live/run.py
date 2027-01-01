@@ -112,24 +112,61 @@ for n,kw,why in(('списана другая сумма',{'amount':100},'amount
 c=C(3);b0=c.bal;call('POST','/admin/user/service/stop',{'user_id':c.id,'user_service_id':c.sub});c.wait(c.sub,'BLOCK');i=c.buy();check('подписка заблокирована',(c.bal,c.limit,c.cancelled(i)['reason']),(b0,300,'parent_not_active'))
 title('цена из заказа, а не из каталога');c=C(3);b0=c.bal;sql("UPDATE services SET cost=400 WHERE service_id=17");i=c.buy(cost=150);sql("UPDATE services SET cost=150 WHERE service_id=17");check('списано 150, лимит 600',(b0-c.bal,c.limit,c.refunds()),(150.0,600,[]))
 title('отмену начали, период закончился');c=C(3);b0=c.bal;e=dt.datetime.utcnow()+dt.timedelta(seconds=16);i=c.buy(e);c.use(400);fail['patch']=99;c.cancel(i,False);time.sleep(max(0,(e-dt.datetime.utcnow()).total_seconds())+2);panel[c.u].update(reset=dt.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'),used=0);fail['patch']=0;c.wait(i,'REMOVED',90);check('возврат по расходу до сброса',(c.refunds(),b0-c.bal,c.limit),([100.0],50.0,300))
-title('ручной лимит до покупки');c=C(3);panel[c.u]['limit']=450*GB;b0=c.bal;i=c.buy(wait=False);time.sleep(6);check('не тронут, задача остановлена',(c.limit,c.st(i)),(450,'PROGRESS'));print('  ',c.answer())
+title('ручной лимит до покупки');c=C(3);panel[c.u]['limit']=450*GB;b0=c.bal;i=c.buy();check('лимит не тронут, деньги вернулись',(c.limit,c.bal,c.cancelled(i)['reason']),(450,b0,'limit_conflict'))
+title('подписка удалена до выдачи')
+for how in('removed','gone','panel'):
+    c=C(3);b0=c.bal;sh('docker','pause','pk-spool');i=c.buy(wait=False)
+    if how=='removed':sql("UPDATE user_services SET status='REMOVED' WHERE user_service_id=%d"%c.sub)
+    if how=='gone':sql("UPDATE user_services SET user_id=1 WHERE user_service_id=%d"%c.sub)
+    if how=='panel':sql("UPDATE user_services SET status='BLOCK' WHERE user_service_id=%d"%c.sub);panel.pop(c.u)
+    sh('docker','unpause','pk-spool');c.wait(i,'ACTIVE');check(how+': полный возврат один раз',(c.refunds(),c.bal,c.cancelled(i)['not_granted']),([150.0],b0,1))
+title('расход вырос, пока отмена ждала')
+c=C(3);b0=c.bal;i=c.buy();c.use(400);fail['patch']=99;c.cancel(i,False);time.sleep(6);c.use(550);fail['patch']=0;c.wait(i,'REMOVED',90);check('до конца периода: 25, лимит по расходу',(c.refunds(),b0-c.bal,c.limit,c.cancelled(i)['kept_bytes']//GB),([25.0],125.0,550,250))
+c=C(3);b0=c.bal;e=dt.datetime.utcnow()+dt.timedelta(seconds=20);i=c.buy(e);c.use(400);fail['patch']=99;c.cancel(i,False);time.sleep(6);c.use(550);time.sleep(max(0,(e-dt.datetime.utcnow()).total_seconds())+2);check('период закончился, сброса нет: деньги ждут',c.refunds(),[]);c.reset();c.use(40);fail['patch']=0;c.wait(i,'REMOVED',90);check('после сброса: 25, а не 100',(c.refunds(),b0-c.bal,c.limit),([25.0],125.0,300))
+title('лимит изменили вручную между стадиями отмены')
+for hand in(300,450):
+    c=C(3);i=c.buy();c.use(400);fail['patch']=99;c.cancel(i,False);time.sleep(6);panel[c.u]['limit']=hand*GB;fail['patch']=0;time.sleep(12);check('%d: деньги не двигаются'%hand,(c.limit,c.refunds(),c.answer()),(hand,[],[['STUCK','"limit_conflict"']]))
+title('SHM убита во время отмены: возврат один раз')
+for ms in(300,900,1500,2500,3200,3600,4200):
+    c=C(3);b0=c.bal;i=c.buy();c.use(400);c.cancel(i,False);time.sleep(ms/1000);sh('docker','kill','pk-spool');sh('docker','start','pk-spool');c.wait(i,'REMOVED',90);check('через %d мс'%ms,(c.refunds(),b0-c.bal,c.limit),([100.0],50.0,400))
 title('ручной лимит');c=C(3);i=c.buy();panel[c.u]['limit']=1000*GB;c.cancel(i,False);time.sleep(8);check('не тронут',c.limit,1000);check('возврата нет',c.refunds(),[]);print('  ',c.answer())
 title('счётчик сбросили вручную, потом отмена');c=C(3);b0=c.bal;c.use(50);i=c.buy();c.use(400);c.reset();c.cancel(i);check('возврат 100, как без сброса',(c.limit,c.refunds(),b0-c.bal),(400,[100.0],50.0))
 c=C(3);i=c.buy();c.use(400);c.reset();c.use(150);c.cancel(i);check('после сброса израсходовано ещё 150',(c.limit,c.refunds()),(550,[25.0]))
 c=C(3);c.use(280);c.reset();i=c.buy();c.use(250);c.cancel(i);check('сброс до покупки не мешает',(c.limit,c.refunds()),(300,[150.0]))
 c=C(3);i=c.buy();sql("UPDATE user_services SET settings=JSON_REMOVE(settings,'$.granted') WHERE user_service_id=%d"%i);c.use(400);c.reset();c.cancel(i,False);time.sleep(6);check('пакет старого шаблона: решает оператор',(c.limit,c.refunds(),c.answer()),(600,[],[['STUCK','"usage_reset"']]))
 title('заказ одной транзакцией')
-def order(c,**k):
-    e=dt.datetime.utcnow()+dt.timedelta(days=3);s=k.pop('sid',None) or sid
-    b={'user_id':c.id,'service_id':c.pack,'cost':c.cost,'end_date':(e+dt.timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S'),'basis':0,'reserve_days':0,'settings':{'purchase_id':uuid.uuid4().hex,'parent_user_service_id':c.sub,'period_ends_at':e.strftime('%Y-%m-%dT%H:%M:%SZ'),'base_limit_bytes':c.base*GB,'addon_bytes':c.gb*GB,'expected_amount':'%d.00'%c.cost},**k}
+DOC='vpnbot_auto_zz'
+def orders(c,ids,**k):
+    sql("DELETE FROM storage WHERE name='%s'"%DOC);e={'user':c.id,'packs':1,'manual':True,**k};
+    if ids:e['pending']={'purchase_id':ids}
+    sql("INSERT INTO storage(user_id,name,data,settings) VALUES(1,'%s','%s','{}')"%(DOC,json.dumps({'version':7,'data':{str(c.sub):e}})))
+def order(c,keep=False,entry=None,**k):
+    e=dt.datetime.utcnow()+dt.timedelta(days=3);s=k.pop('sid',None) or sid;pid=k.pop('pid',None) or uuid.uuid4().hex
+    if not keep:orders(c,pid,**(entry or {}))
+    b={'document':DOC,'closes_at':int(time.time())+600,'user_id':c.id,'service_id':c.pack,'cost':c.cost,'end_date':(e+dt.timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S'),'basis':0,'reserve_days':0,'settings':{'purchase_id':pid,'parent_user_service_id':c.sub,'period_ends_at':e.strftime('%Y-%m-%dT%H:%M:%SZ'),'base_limit_bytes':c.base*GB,'addon_bytes':c.gb*GB,'expected_amount':'%d.00'%c.cost},**k}
     r=urllib.request.Request(api+'/shm/v1/template/traffic_order',method='POST',data=json.dumps(b).encode(),headers={'Content-Type':'application/json','session-id':s});return json.load(urllib.request.urlopen(r,timeout=60))
 count=lambda c:len(sql("SELECT 1 FROM user_services WHERE user_id=%d AND service_id=%d"%(c.id,c.pack)))
-c=C(3);b0=c.bal;R=[];T=[threading.Thread(target=lambda:R.append(order(c)['result'])) for _ in range(5)];[t.start() for t in T];[t.join() for t in T];check('пять сразу: один заказ',(sorted(R),b0-c.bal,count(c)),(['changed']*4+['created'],150,1))
+c=C(3);b0=c.bal;R=[];orders(c,'f'*32);T=[threading.Thread(target=lambda:R.append(order(c,keep=True,pid='f'*32)['result'])) for _ in range(5)];[t.start() for t in T];[t.join() for t in T];check('пять сразу: один заказ',(sorted(R),b0-c.bal,count(c)),(['changed']*4+['created'],150,1))
 c=C(3);check('другая цена',(order(c,cost=100)['result'],count(c)),('price',0))
 s=call('PUT','/admin/user/session?user_id=%d'%c.id,{'user_id':c.id}).get('id');check('клиенту запрещено',(order(c,sid=s),count(c)),({'result':'denied'},0))
 def debit(c,m,secs):
     q=threading.Thread(target=lambda:sql('START TRANSACTION;UPDATE users SET balance=balance-%d WHERE user_id=%d;DO SLEEP(%d);COMMIT'%(m,c.id,secs)));q.start();time.sleep(1);return q
 def renewal(c):sql("UPDATE user_services SET expire=NOW()+INTERVAL 5 DAY WHERE user_service_id=%d"%c.sub)
+c=C(3);orders(c,'a'*32);check('заказ, которого уже нет в документе бота',(order(c,keep=True)['result'],count(c)),('stale',0));orders(c,None);check('запись о заказе снята',(order(c,keep=True)['result'],count(c)),('stale',0))
+check('автодокупку выключили после записи заказа',(order(c,entry={'manual':False,'max':0})['result'],count(c)),('auto_off',0));check('предел уменьшили',(order(c,entry={'manual':False,'max':1,'packs':2})['result'],count(c)),('auto_off',0))
+check('продажа закрыта',(order(c,closes_at=int(time.time())-1)['result'],count(c)),('closed',0))
+c=C(3);call('POST','/admin/user/service/stop',{'user_id':c.id,'user_service_id':c.sub});c.wait(c.sub,'BLOCK');check('подписка заблокирована',(order(c)['result'],count(c)),('parent',0))
+c=C(3);d=C(3);check('чужая подписка',(order(c,settings={'purchase_id':'c'*32,'parent_user_service_id':d.sub,'addon_bytes':1,'period_ends_at':'2030-01-01T00:00:00Z'},pid='c'*32)['result'],count(c)),('stale',0))
+src=open(D+'/order').read();bad=src.replace("plan = client.pays.forecast('days', p.reserve_days);","plan = client.pays.forecast('days', p.reserve_days); CALL plan.items.0.next.delete('total');");assert bad!=src
+put=lambda t:sql("REPLACE INTO templates(id,data,settings) VALUES('traffic_order',FROM_BASE64('%s'),'{}');"%__import__('base64').b64encode(t.encode()).decode())
+c=C(3,2000);renewal(c);put(bad);check('прогноз без суммы',(order(c,reserve_days=30)['result'],count(c)),('forecast',0));put(src)
+title('выключение автодокупки ждёт начатый заказ')
+def off(c,R):
+    r=urllib.request.Request(api+'/shm/v1/template/traffic_document',method='POST',data=json.dumps({'name':DOC,'version':7,'data':'{"version":8,"data":{"%d":{"user":%d,"max":0}}}'%(c.sub,c.id)}).encode(),headers={'Content-Type':'application/json','session-id':sid});R.append((json.load(urllib.request.urlopen(r,timeout=60))['result'],count(c)))
+bad=[]
+for wait in(0,.05,.1,.15,.2,.3,.5,.8):
+    c=C(3);orders(c,'d'*32,manual=False,max=1);R=[];O=[];T=threading.Thread(target=lambda:O.append(order(c,keep=True,pid='d'*32)['result']));T.start();time.sleep(wait);off(c,R);T.join();time.sleep(1);bad+=[(wait,R,O,count(c))] if R[0][1]!=count(c) else [];print('  ',wait,O,R,count(c))
+check('после подтверждения новых списаний нет',bad,[])
 c=C(3,450);renewal(c);r=order(c,reserve_days=30);check('запас 150 есть ровно',(r['result'],c.bal),('created',150))
 c=C(3,449);renewal(c);r=order(c,reserve_days=30);check('не хватает рубля на продление',(r['result'],float(r['reserve']),c.bal,count(c)),('reserve',150,299,0))
 c=C(3,450);renewal(c);q=debit(c,50,4);r=order(c,reserve_days=30);q.join();check('чужое списание во время заказа: запас цел',(r['result'],c.bal,count(c)),('reserve',250,0))
@@ -162,7 +199,7 @@ title('подписка занята другой задачей');c=C(3)
 h=subprocess.Popen(['docker','exec','-i','pk-mysql','mysql','-N','-h127.0.0.1','-ushm','-p'+PW,'shm'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,text=True)
 h.stdin.write("BEGIN;SELECT * FROM user_services WHERE user_service_id=%d FOR UPDATE;\n"%c.sub);h.stdin.flush();time.sleep(1)
 i=c.buy(wait=False);time.sleep(6);check('ждёт',c.limit,300);print('  ',c.answer());h.stdin.write('COMMIT;\n');h.stdin.close();c.wait(i,'ACTIVE');check('выдан после освобождения',c.limit,600)
-title('безлимит и чужая подписка');c=C(3);panel[c.u]['limit']=0;i=c.buy(wait=False);time.sleep(5);check('безлимит в панели не тронут',c.limit,0);print('  ',c.answer())
-o=C(3);k=c.sub;c.sub=o.sub;c.buy(wait=False);time.sleep(5);check('чужая не изменена',o.limit,300);c.sub=k;print('  ',c.answer())
+title('безлимит и чужая подписка');c=C(3);b0=c.bal;panel[c.u]['limit']=0;i=c.buy();check('безлимит не тронут, деньги вернулись',(c.limit,c.bal,c.cancelled(i)['not_granted']),(0,b0,1))
+o=C(3);k=c.sub;c.sub=o.sub;i=c.buy();check('чужая не изменена, деньги вернулись',(o.limit,c.bal,c.cancelled(i)['not_granted']),(300,b0,1));c.sub=k
 print('ИТОГО ошибок:',fails)
 sys.exit(bool(fails))

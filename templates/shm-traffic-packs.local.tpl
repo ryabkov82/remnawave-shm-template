@@ -5,21 +5,24 @@
   Лимит подписки = лимит тарифа + объём действующих пакетов
                    + израсходованная часть отменённых пакетов периода.
 
-  REMOVE до конца периода - отмена, два запуска одной задачи:
-  1) settings.cancel_started: лимит до отмены и расход. Задача отвечает FAIL,
-     SHM фиксирует запись и повторяет задачу;
-  2) лимит уменьшается на неизрасходованную часть. Деньги возвращаются только
-     после ответа панели, вместе с записью settings.cancel: SHM сохраняет всё,
-     что сделала задача, одной транзакцией. Если запуск прервался между панелью
-     и SHM, следующий увидит уменьшенный лимит и вернёт деньги за ту же часть.
+  REMOVE до конца периода - отмена. Первый запуск записывает settings.
+  cancel_started: лимит, расход и новый лимит target_bytes, отвечает FAIL, SHM
+  фиксирует запись и повторяет задачу. Следующий ставит этот лимит и только
+  после ответа панели возвращает деньги за то, что не израсходовано к этому
+  моменту. Если ответ панели потерялся, лимит уже равен записанному. Любое
+  другое значение поставил не шаблон: limit_conflict, деньги не двигаются.
+  Возврат и settings.cancel SHM сохраняет одной транзакцией.
+
+  Если период закончился раньше, расход до сброса считается по счётчику за всё
+  время.
 
   Расход берётся из счётчика периода. Если его сбросили вручную уже после
   выдачи пакета, расход считается по счётчику за всё время: его значение
   записано при выдаче в settings.granted.
 
-  CREATE, который выдать уже нельзя (период закончился, подписка не работает,
-  списана не та сумма, срок услуги не применился), возвращает всю оплату:
-  settings.cancel с not_granted.
+  CREATE, который выдать нельзя, возвращает всю оплату: settings.cancel с
+  not_granted. Причины: период закончился, подписка удалена или не работает,
+  лимит изменён вручную, списана не та сумма, не применился срок.
 
   REMOVE после конца периода ждёт сброса счётчика панелью и снимает пакет.
   Для отменённого пакета он же снимает оставленную израсходованную часть.
@@ -49,6 +52,20 @@
      CALL user.set_balance('balance', money);
    END;
 END }}
+{{# Полный возврат: пакет не выдан. Причина - why. #}}
+{{ BLOCK refuse;
+   free = addon; used = 0; not_granted = 1;
+   INCLUDE give_back;
+   s = us.settings;
+   res = { status = SUCCESS, message = 'refunded', reason = why, refund = s.cancel.refund };
+END }}
+{{# Поставить лимит level. done = 1, если панель подтвердила. #}}
+{{ BLOCK put;
+   body = '{"username":"us_' _ parent_id _ '","trafficLimitBytes":' _ level _ '}';
+   r = http.patch(conf.api _ '/api/users', headers = auth, content = body, full_response = 1);
+   done = r.http_code == 200 && r.body.response.trafficLimitBytes == level;
+   IF done; limit = level; ELSE; res = { status = FAIL, error = 'panel_rejected', code = r.http_code }; END;
+END }}
 {{ BLOCK packs }}
 {{ s = us.settings;
    parent_id = s.parent_user_service_id;
@@ -65,11 +82,9 @@ END }}
    IF us.get_expire; v = us.get_expire; expire = INCLUDE sec; END;
 
    parent = user.srv('us', '_id', parent_id);
-   IF !parent || parent.get_user_id != us.get_user_id;
-     res = { status = STUCK, error = 'parent_not_owned' }; RETURN;
-   END;
-   IF !parent.lock; res = { status = FAIL, error = 'parent_locked' }; RETURN; END;
-   IF parent.get_status == 'PROGRESS';
+   owned = parent && parent.get_user_id == us.get_user_id;
+   IF owned && !parent.lock; res = { status = FAIL, error = 'parent_locked' }; RETURN; END;
+   IF owned && parent.get_status == 'PROGRESS';
      res = { status = FAIL, error = 'parent_in_progress' }; RETURN;
    END;
 
@@ -77,13 +92,12 @@ END }}
    FOREACH svc IN services.items;
      IF svc.settings.traffic_addon;
        addon_ids.push(svc.service_id);
-       IF svc.service_id == us.get_service_id;
+       IF owned && svc.service_id == us.get_service_id;
          FOREACH id IN svc.settings.traffic_addon.parent_service_ids; IF id == parent.get_service_id; allowed = 1; END; END;
        END;
      END;
-     IF svc.service_id == parent.get_service_id; base = svc.settings.remnawave.traffic_limit_bytes; END;
+     IF owned && svc.service_id == parent.get_service_id; base = svc.settings.remnawave.traffic_limit_bytes; END;
    END;
-   IF !(base > 0); res = { status = STUCK, error = 'parent_unlimited' }; RETURN; END;
 
    paid = {};
    FOREACH w IN user.wd.items(where = { service_id = addon_ids }).pluck('pairs');
@@ -91,6 +105,19 @@ END }}
    END;
    self = us.id;
    self_paid = paid.$self;
+   # Оплаченный, но не выданный пакет: подписки нет или лимит ей не нужен.
+   IF event_name == 'CREATE';
+     IF !self_paid; res = { status = FAIL, error = 'payment_not_confirmed' }; RETURN; END;
+     IF s.cancel; res = { status = SUCCESS, message = 'refunded', refund = s.cancel.refund }; RETURN; END;
+     why = '';
+     IF !owned; why = 'parent_not_owned';
+     ELSIF parent.get_status == 'REMOVED'; why = 'parent_not_active';
+     ELSIF !(base > 0); why = 'parent_unlimited';
+     END;
+     IF why && !s.granted; PROCESS refuse; RETURN; END;
+   END;
+   IF !owned; res = { status = STUCK, error = 'parent_not_owned' }; RETURN; END;
+   IF !(base > 0); res = { status = STUCK, error = 'parent_unlimited' }; RETURN; END;
 
    conf = server(task.event_settings.server_id).settings.remnawave;
    IF !conf.api || !conf.token; res = { status = STUCK, error = 'panel_not_configured' }; RETURN; END;
@@ -99,6 +126,9 @@ END }}
    panel = r.body.response;
    IF r.http_code == 404 && event_name == 'REMOVE' && parent.get_status == 'REMOVED';
      res = { status = SUCCESS, message = 'parent_absent' }; RETURN;
+   END;
+   IF r.http_code == 404 && event_name == 'CREATE' && !s.granted && (now >= ends || parent.get_status != 'ACTIVE');
+     why = 'parent_not_active'; PROCESS refuse; RETURN;
    END;
    IF r.http_code != 200 || panel.username != 'us_' _ parent_id || !panel.trafficLimitBytes.defined;
      res = { status = FAIL, error = 'panel_unavailable', code = r.http_code }; RETURN;
@@ -139,9 +169,6 @@ END }}
    END;
 
    IF event_name == 'CREATE';
-     IF !self_paid; res = { status = FAIL, error = 'payment_not_confirmed' }; RETURN; END;
-     IF s.cancel; res = { status = SUCCESS, message = 'refunded', refund = s.cancel.refund }; RETURN; END;
-     why = '';
      agreed = s.expected_amount * 100; agreed = agreed FILTER format('%.0f');
      charged = self_paid * 100; charged = charged FILTER format('%.0f');
      IF agreed != charged; why = 'amount_mismatch';
@@ -151,19 +178,15 @@ END }}
      ELSIF now >= ends; IF limit < full + ended; why = 'period_closed'; END;
      ELSIF parent.get_status != 'ACTIVE'; IF limit < full; why = 'parent_not_active'; END;
      END;
-     IF why;
-       free = addon; not_granted = 1;
-       INCLUDE give_back;
-       s = us.settings;
-       res = { status = SUCCESS, message = 'refunded', reason = why, refund = s.cancel.refund }; RETURN;
+     IF !why && now < ends && limit != full;
+       # Без этого пакета и, возможно, без соседних. Другой лимит поставили вручную.
+       known = 0; FOREACH gap IN gaps; IF limit == without - gap; known = 1; END; END;
+       IF !known; why = 'limit_conflict'; END;
      END;
+     IF why && !s.granted; PROCESS refuse; RETURN; END;
+     IF why; res = { status = STUCK, error = why, limit = limit, expected = full }; RETURN; END;
      IF now >= ends; res = { status = SUCCESS, message = 'applied', limit = limit }; RETURN; END;
      target = full;
-     IF limit != full;
-       # Без этого пакета и, возможно, без соседних.
-       known = 0; FOREACH gap IN gaps; IF limit == without - gap; known = 1; END; END;
-       IF !known; res = { status = STUCK, error = 'limit_conflict', limit = limit, expected = without }; RETURN; END;
-     END;
    ELSIF event_name == 'REMOVE';
      IF !self_paid; res = { status = SUCCESS, message = 'unpaid' }; RETURN; END;
      IF now < ends;
@@ -190,26 +213,26 @@ END }}
          begun = s.cancel_started;
          IF !begun || (limit == full && begun.limit_bytes != full);
            IF !known; res = { status = STUCK, error = 'limit_conflict', limit = limit, expected = full }; RETURN; END;
-           CALL us.settings({ cancel_started = { limit_bytes = limit, used_bytes = used, free_bytes = free, at = date.format(date.now, '%Y-%m-%dT%H:%M:%SZ', gmt = 1) } }).settings_save;
+           CALL us.settings({ cancel_started = { limit_bytes = limit, target_bytes = limit - free, free_bytes = free, used_bytes = used, lifetime_bytes = life,
+             at = date.format(date.now, '%Y-%m-%dT%H:%M:%SZ', gmt = 1) } }).settings_save;
            res = { status = FAIL, error = 'cancel_started' }; RETURN;
          END;
          before = begun.limit_bytes;
-         IF limit != before;
-           # Лимит уже уменьшен, но прошлый запуск не дошёл до записи в SHM.
-           free = before - limit;
-           IF free < 0 || free > addon; res = { status = STUCK, error = 'limit_conflict', limit = limit, expected = before }; RETURN; END;
-         END;
+         # Пока задача ждала, клиент мог израсходовать больше.
+         IF free > begun.free_bytes; free = begun.free_bytes; END;
          target = before - free;
+         IF limit != before && limit != begun.target_bytes && limit != target;
+           res = { status = STUCK, error = 'limit_conflict', limit = limit, expected = before }; RETURN;
+         END;
+         # Сначала записанный лимит: его узнает следующий запуск, если ответ
+         # потеряется. Затем, если расход вырос, лимит поднимается до расхода.
+         IF limit == before && limit != begun.target_bytes;
+           level = begun.target_bytes; PROCESS put; IF !done; RETURN; END;
+         END;
        END;
      ELSE;
        # Отмену не успели начать до конца периода: расход уже сброшен.
-       IF !s.cancel && s.cancel_started;
-         # Отмену начали вовремя. Расход уже мог обнулиться, считаем по записанному.
-         free = s.cancel_started.free_bytes;
-         used = s.cancel_started.used_bytes; why = 'cancelled';
-         INCLUDE give_back;
-         s = us.settings;
-       ELSIF !s.cancel && expire && expire + 300 < till;
+       IF !s.cancel && !s.cancel_started && expire && expire + 300 < till;
          res = { status = STUCK, error = 'cancel_missed' }; RETURN;
        END;
        # NO_RESET сбрасывает основной шаблон при новой оплате. Пока подписка
@@ -217,6 +240,25 @@ END }}
        # SHM её разблокировать.
        IF reset < ends && !(panel.trafficLimitStrategy == 'NO_RESET' && parent.get_status == 'BLOCK');
          res = { status = FAIL, error = 'reset_not_confirmed' }; RETURN;
+       END;
+       IF !s.cancel && s.cancel_started;
+         # Отмену начали вовремя, но не закончили. Возврат - по всему расходу до
+         # сброса: прирост счётчика за всё время без того, что набралось после.
+         begun = s.cancel_started;
+         later = 0;
+         IF reset >= ends;
+           later = used;
+           v = panel.lastTrafficResetAt; at = INCLUDE sec;
+           IF at + zone > till + 2160000; later = -1; END; # прошёл не один сброс
+         END;
+         IF later < 0 || !used.defined || !life.defined || !begun.lifetime_bytes.defined || life - later < begun.lifetime_bytes;
+           res = { status = STUCK, error = 'usage_reset' }; RETURN;
+         END;
+         spent = life - later - begun.lifetime_bytes;
+         free = begun.free_bytes - spent; IF free < 0; free = 0; END;
+         used = begun.used_bytes + spent; why = 'cancelled';
+         INCLUDE give_back;
+         s = us.settings;
        END;
        target = without;
        # Лимит, выставленный вручную, не меняем.
@@ -229,13 +271,7 @@ END }}
      res = { status = STUCK, error = 'unexpected_event' }; RETURN;
    END;
 
-   IF limit != target;
-     body = '{"username":"us_' _ parent_id _ '","trafficLimitBytes":' _ target _ '}';
-     r = http.patch(conf.api _ '/api/users', headers = auth, content = body, full_response = 1);
-     IF r.http_code != 200 || r.body.response.trafficLimitBytes != target;
-       res = { status = FAIL, error = 'panel_rejected', code = r.http_code }; RETURN;
-     END;
-   END;
+   IF limit != target; level = target; PROCESS put; IF !done; RETURN; END; END;
    IF event_name == 'CREATE' && !s.granted && used.defined && life.defined;
      CALL us.settings({ granted = { used_bytes = used, lifetime_bytes = life, at = date.format(date.now, '%Y-%m-%dT%H:%M:%SZ', gmt = 1) } }).settings_save;
    END;

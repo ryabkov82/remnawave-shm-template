@@ -261,6 +261,7 @@ def _run_event(
     hwid: str = "",
     packs: str = "",
     paid_at: str = "",
+    expire: str = "2026-12-31 23:59:59",
     panel: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     rendered = _render_full(
@@ -270,6 +271,7 @@ def _run_event(
         hwid=hwid,
         packs=packs,
         paid_at=paid_at,
+        expire=expire,
     )
     with tempfile.TemporaryDirectory() as tmp:
         script = os.path.join(tmp, "rendered.sh")
@@ -495,7 +497,8 @@ class TemplateTrafficPacksTests(unittest.TestCase):
 
     def test_no_reset_renewal_drops_packs_of_the_previous_period(self) -> None:
         packs = f"{300 * GB}:{_end(timedelta(minutes=-1))} "
-        self.assertEqual(self._limit(packs, "NO_RESET"), BASE)
+        paid = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(self._limit(packs, "NO_RESET", paid_at=paid), BASE)
 
     def test_unlimited_tariff_stays_unlimited(self) -> None:
         self.assertEqual(self._limit(f"{300 * GB}:{FUTURE} ", base=0), 0)
@@ -509,6 +512,34 @@ class TemplateTrafficPacksTests(unittest.TestCase):
                 self.assertNotEqual(result["code"], 0)
                 self.assertIsNone(result["patch"])
                 self.assertEqual(_post_paths(result), [])
+
+
+class TemplateRepeatedRenewalTests(unittest.TestCase):
+    """NO_RESET: one renewal resets the counter once, however often the task runs."""
+
+    def _resets(self, paid: timedelta, last: timedelta, start: Optional[timedelta] = None) -> int:
+        now = datetime.now(timezone.utc)
+        result = _run_event(
+            "PROLONGATE",
+            traffic_limit_bytes=str(BASE),
+            traffic_limit_strategy="NO_RESET",
+            paid_at=(now + paid).strftime("%Y-%m-%d %H:%M:%S"),
+            expire=(now + (start or paid) + timedelta(days=31)).strftime("%Y-%m-%d %H:%M:%S"),
+            panel={"createdAt": _iso(timedelta(days=-200)), "lastTrafficResetAt": _iso(last)},
+        )
+        self.assertEqual(result["code"], 0, result["stderr"])
+        self.assertEqual(result["patch"]["trafficLimitBytes"], BASE)
+        return len(result["resets"])
+
+    def test_first_run_resets(self) -> None:
+        self.assertEqual(self._resets(timedelta(seconds=-5), timedelta(days=-31)), 1)
+
+    def test_repeated_task_does_not_reset_again(self) -> None:
+        self.assertEqual(self._resets(timedelta(minutes=-1), timedelta(seconds=-30)), 0)
+        self.assertEqual(self._resets(timedelta(days=-5), timedelta(days=-5, seconds=30)), 0)
+
+    def test_period_paid_in_advance_still_resets(self) -> None:
+        self.assertEqual(self._resets(timedelta(days=-40), timedelta(days=-20), timedelta(seconds=-5)), 1)
 
 
 class TemplateActivateResetTests(unittest.TestCase):
