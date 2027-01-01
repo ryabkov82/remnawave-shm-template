@@ -307,9 +307,6 @@ def _render(
         "{{ us.id }}": "42",
         "{{ server.settings.remnawave.sanitize_username }}": "false",
         "{{ us.expire }}": "2026-12-31 23:59:59",
-        "{{ us.service.category }}": "",
-        "{{ us.service_id }}": "",
-        "{{ us.user_id }}": "",
         "{{ toJson(user.login) }}": json.dumps("alice"),
         "{{ toJson(user.full_name) }}": json.dumps("Alice Example"),
         "{{ toJson(user.settings.telegram.login) }}": json.dumps("alice_tg"),
@@ -748,17 +745,12 @@ class InternalSquadSelectionSourceTests(unittest.TestCase):
         self.assertIn("_resolve_internal_squad_uuid_by_name()", text)
         self.assertIn('toJson(us.service.settings.remnawave.internal_squad_pool_names)', text)
 
-    def test_prolongate_reset_helper_is_unchanged_in_place(self) -> None:
+    def test_prolongate_resets_only_through_the_helper(self) -> None:
         text = TEMPLATE.read_text(encoding="utf-8")
         prolongate = text.split("PROLONGATE)", 1)[1].split("UPDATE)", 1)[0]
-        self.assertIn("_reset_traffic_on_prolongate_if_needed", prolongate)
+        self.assertIn("_reset_traffic_if_needed", prolongate)
         self.assertNotIn("_reset_user_traffic", prolongate)
         self.assertNotIn("_select_internal_squad_for_create", prolongate)
-        self.assertIn('_should_reset_traffic_on_prolongate', text)
-        reset_fn = text.split("_should_reset_traffic_on_prolongate()", 1)[1].split(
-            "_reset_traffic_on_prolongate_if_needed()", 1
-        )[0]
-        self.assertIn('[[ "${strategy}" == "NO_RESET" ]]', reset_fn)
 
 
 if __name__ == "__main__":

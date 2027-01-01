@@ -75,9 +75,6 @@ def _render(
         "{{ us.id }}": "42",
         "{{ server.settings.remnawave.sanitize_username }}": "false",
         "{{ us.expire }}": expire,
-        "{{ us.service.category }}": "",
-        "{{ us.service_id }}": "",
-        "{{ us.user_id }}": "",
     }
     # SHM replaces {{ toJson(user.*) }} with a JSON string. The unfixed template
     # still interpolates the raw {{ user.* }} value into shell source.

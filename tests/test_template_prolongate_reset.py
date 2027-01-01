@@ -11,6 +11,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,7 +28,7 @@ _http_get() {
   local p="$1"
   echo "GET ${p}" >> "${CALL_LOG}"
   if [[ "${p}" == /api/users/by-username/* ]]; then
-    printf '%s' '{"response":{"id":77}}'
+    printf '%s' "${PANEL_USER}"
     return 0
   fi
   if [[ "${p}" == /api/subscriptions/by-username/* ]]; then
@@ -213,9 +214,11 @@ def _render_full(
     traffic_limit_strategy: str = "",
     hwid: str = "",
     expire: str = "2026-12-31 23:59:59",
+    packs: str = "",
+    paid_at: str = "",
 ) -> str:
     text = TEMPLATE.read_text(encoding="utf-8")
-    text = substitute_match(text)
+    text = substitute_match(text, packs=packs, paid_at=paid_at)
     replacements = {
         "{{ event_name }}": event,
         "{{ user.gen_session.id }}": "test-session",
@@ -234,9 +237,6 @@ def _render_full(
         "{{ us.id }}": "42",
         "{{ server.settings.remnawave.sanitize_username }}": "false",
         "{{ us.expire }}": expire,
-        "{{ us.service.category }}": "",
-        "{{ us.service_id }}": "",
-        "{{ us.user_id }}": "",
         "{{ toJson(user.login) }}": json.dumps("alice"),
         "{{ toJson(user.full_name) }}": json.dumps("Alice Example"),
         "{{ toJson(user.settings.telegram.login) }}": json.dumps("alice_tg"),
@@ -259,12 +259,19 @@ def _run_event(
     traffic_limit_bytes: str = "",
     traffic_limit_strategy: str = "",
     hwid: str = "",
+    packs: str = "",
+    paid_at: str = "",
+    expire: str = "2026-12-31 23:59:59",
+    panel: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     rendered = _render_full(
         event=event,
         traffic_limit_bytes=traffic_limit_bytes,
         traffic_limit_strategy=traffic_limit_strategy,
         hwid=hwid,
+        packs=packs,
+        paid_at=paid_at,
+        expire=expire,
     )
     with tempfile.TemporaryDirectory() as tmp:
         script = os.path.join(tmp, "rendered.sh")
@@ -276,6 +283,7 @@ def _run_event(
         Path(call_log).write_text("", encoding="utf-8")
         Path(reset_log).write_text("", encoding="utf-8")
         env = os.environ.copy()
+        env["PANEL_USER"] = json.dumps({"response": {"id": USER_ID, **(panel or {})}})
         env["CALL_LOG"] = call_log
         env["RESET_LOG"] = reset_log
         env["PATCH_BODY"] = patch_body
@@ -383,7 +391,7 @@ class TemplateProlongateResetTests(unittest.TestCase):
         self.assertIn("strategy=MONTH", result["stdout"])
 
     def test_invalid_strategy_fails_without_mutations(self) -> None:
-        result = _run_event("PROLONGATE", traffic_limit_strategy="MONTH_ROLLING")
+        result = _run_event("PROLONGATE", traffic_limit_strategy="YEAR")
         self.assertNotEqual(result["code"], 0)
         self.assertIn("Invalid traffic_limit_strategy", result["stderr"])
         self.assertEqual(result["resets"], [])
@@ -446,29 +454,124 @@ class TemplateProlongateResetTests(unittest.TestCase):
         self.assertIn("expireAt", result["patch"])
 
 
-class TemplateProlongateSourceTests(unittest.TestCase):
-    def test_reset_helper_uses_effective_strategy(self) -> None:
-        text = TEMPLATE.read_text(encoding="utf-8")
-        prolongate = text.split("PROLONGATE)", 1)[1].split("UPDATE)", 1)[0]
-        self.assertIn("_reset_traffic_on_prolongate_if_needed", prolongate)
-        self.assertNotIn("_reset_user_traffic", prolongate)
-        self.assertNotIn("+ reset traffic", prolongate)
-        self.assertIn("_effective_traffic_limit_strategy", text)
-        self.assertIn("_should_reset_traffic_on_prolongate", text)
+GB = 1024**3
+BASE = 300 * GB
+FUTURE = "29990101000000"
 
-    def test_reset_user_traffic_call_sites(self) -> None:
-        text = TEMPLATE.read_text(encoding="utf-8")
-        calls = [
-            line
-            for line in text.splitlines()
-            if "_reset_user_traffic" in line and not line.strip().startswith("#")
-        ]
-        definitions = [line for line in calls if line.strip().startswith("_reset_user_traffic()")]
-        invocations = [line for line in calls if line not in definitions]
-        self.assertEqual(len(definitions), 1)
-        self.assertEqual(len(invocations), 1)
-        self.assertIn("_reset_traffic_on_prolongate_if_needed", text)
-        self.assertTrue(any("_reset_user_traffic" in line for line in invocations))
+
+def _iso(delta: timedelta) -> str:
+    return (datetime.now(timezone.utc) + delta).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _end(delta: timedelta) -> str:
+    return (datetime.now(timezone.utc) + delta).strftime("%Y%m%d%H%M%S")
+
+
+class TemplateTrafficPacksTests(unittest.TestCase):
+    def _limit(self, packs: str, strategy: str = "MONTH", event: str = "PROLONGATE", **kwargs: Any) -> int:
+        base = kwargs.pop("base", BASE)
+        kwargs.setdefault("panel", {"lastTrafficResetAt": _iso(timedelta(days=-10))})
+        result = _run_event(
+            event, traffic_limit_bytes=str(base), traffic_limit_strategy=strategy, packs=packs, **kwargs
+        )
+        self.assertEqual(result["code"], 0, result["stderr"])
+        self.assertEqual(result["patch"]["trafficLimitStrategy"], strategy)
+        return result["patch"]["trafficLimitBytes"]
+
+    def test_open_period_adds_every_pack(self) -> None:
+        packs = f"{300 * GB}:{FUTURE} {300 * GB}:{FUTURE} {100 * GB}:{FUTURE} "
+        for strategy in ("MONTH", "MONTH_ROLLING"):
+            for event in ("PROLONGATE", "ACTIVATE"):
+                with self.subTest(strategy=strategy, event=event):
+                    self.assertEqual(self._limit(packs, strategy, event), 1000 * GB)
+
+    def test_used_cancelled_pack_adds_nothing(self) -> None:
+        self.assertEqual(self._limit(f"0:{FUTURE} "), BASE)
+
+    def test_ended_pack_counts_until_the_panel_resets_the_counter(self) -> None:
+        packs = f"{300 * GB}:{_end(timedelta(hours=-1))} "
+        self.assertEqual(self._limit(packs, "MONTH_ROLLING"), 600 * GB)
+        self.assertEqual(self._limit(packs, "MONTH_ROLLING", panel={}), 600 * GB)
+        reset = {"lastTrafficResetAt": _iso(timedelta(minutes=-10))}
+        self.assertEqual(self._limit(packs, "MONTH_ROLLING", panel=reset), BASE)
+
+    def test_no_reset_renewal_drops_packs_of_the_previous_period(self) -> None:
+        packs = f"{300 * GB}:{_end(timedelta(minutes=-1))} "
+        paid = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(self._limit(packs, "NO_RESET", paid_at=paid), BASE)
+
+    def test_unlimited_tariff_stays_unlimited(self) -> None:
+        self.assertEqual(self._limit(f"{300 * GB}:{FUTURE} ", base=0), 0)
+
+    def test_unreadable_pack_list_changes_nothing(self) -> None:
+        for packs in (f":{FUTURE}", f"{GB}:2026", "HASH(0x1)"):
+            with self.subTest(packs=packs):
+                result = _run_event(
+                    "ACTIVATE", traffic_limit_bytes=str(BASE), traffic_limit_strategy="MONTH", packs=packs
+                )
+                self.assertNotEqual(result["code"], 0)
+                self.assertIsNone(result["patch"])
+                self.assertEqual(_post_paths(result), [])
+
+
+class TemplateRepeatedRenewalTests(unittest.TestCase):
+    """NO_RESET: one renewal resets the counter once, however often the task runs."""
+
+    def _resets(self, paid: timedelta, last: timedelta, start: Optional[timedelta] = None) -> int:
+        now = datetime.now(timezone.utc)
+        result = _run_event(
+            "PROLONGATE",
+            traffic_limit_bytes=str(BASE),
+            traffic_limit_strategy="NO_RESET",
+            paid_at=(now + paid).strftime("%Y-%m-%d %H:%M:%S"),
+            expire=(now + (start or paid) + timedelta(days=31)).strftime("%Y-%m-%d %H:%M:%S"),
+            panel={"createdAt": _iso(timedelta(days=-200)), "lastTrafficResetAt": _iso(last)},
+        )
+        self.assertEqual(result["code"], 0, result["stderr"])
+        self.assertEqual(result["patch"]["trafficLimitBytes"], BASE)
+        return len(result["resets"])
+
+    def test_first_run_resets(self) -> None:
+        self.assertEqual(self._resets(timedelta(seconds=-5), timedelta(days=-31)), 1)
+
+    def test_repeated_task_does_not_reset_again(self) -> None:
+        self.assertEqual(self._resets(timedelta(minutes=-1), timedelta(seconds=-30)), 0)
+        self.assertEqual(self._resets(timedelta(days=-5), timedelta(days=-5, seconds=30)), 0)
+
+    def test_period_paid_in_advance_still_resets(self) -> None:
+        self.assertEqual(self._resets(timedelta(days=-40), timedelta(days=-20), timedelta(seconds=-5)), 1)
+
+
+class TemplateActivateResetTests(unittest.TestCase):
+    def _resets(self, paid: timedelta, panel: Dict[str, Any], strategy: str = "NO_RESET") -> int:
+        paid_at = (datetime.now(timezone.utc) + paid).strftime("%Y-%m-%d %H:%M:%S")
+        result = _run_event(
+            "ACTIVATE", traffic_limit_bytes=str(BASE), traffic_limit_strategy=strategy, paid_at=paid_at, panel=panel
+        )
+        self.assertEqual(result["code"], 0, result["stderr"])
+        self.assertEqual(result["patch"]["trafficLimitBytes"], BASE)
+        return len(result["resets"])
+
+    def test_new_payment_after_block_resets_once(self) -> None:
+        old = {"createdAt": _iso(timedelta(days=-90)), "lastTrafficResetAt": _iso(timedelta(days=-40))}
+        self.assertEqual(self._resets(timedelta(minutes=-1), old), 1)
+        self.assertEqual(self._resets(timedelta(minutes=-1), {"createdAt": _iso(timedelta(days=-40))}), 1)
+        done = {**old, "lastTrafficResetAt": _iso(timedelta())}
+        self.assertEqual(self._resets(timedelta(minutes=-1), done), 0)
+
+    def test_unblock_inside_the_paid_period_does_not_reset(self) -> None:
+        panel = {"createdAt": _iso(timedelta(days=-5)), "lastTrafficResetAt": None}
+        self.assertEqual(self._resets(timedelta(days=-5, minutes=-1), panel), 0)
+
+    def test_panel_managed_strategies_are_not_reset(self) -> None:
+        panel = {"createdAt": _iso(timedelta(days=-90))}
+        for strategy in ("MONTH", "MONTH_ROLLING"):
+            self.assertEqual(self._resets(timedelta(minutes=-1), panel, strategy), 0)
+
+    def test_unknown_reset_date_changes_nothing(self) -> None:
+        result = _run_event("ACTIVATE", traffic_limit_strategy="NO_RESET", paid_at="2026-12-01 00:00:00")
+        self.assertNotEqual(result["code"], 0)
+        self.assertIsNone(result["patch"])
 
 
 if __name__ == "__main__":
